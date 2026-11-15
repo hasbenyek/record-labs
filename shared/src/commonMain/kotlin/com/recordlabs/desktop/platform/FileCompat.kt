@@ -36,6 +36,13 @@ expect class File {
     fun appendText(text: String)
 }
 
+/**
+ * What the image loader (Coil) reads this file as: java.io.File on the desktop and Android,
+ * an okio Path on iOS. (Coil does not know this wrapper itself: handed over as it is, a
+ * local picture such as a local song's cover never loaded.)
+ */
+expect val File.imageModel: Any
+
 val File.extension: String get() = name.substringAfterLast('.', "")
 val File.nameWithoutExtension: String get() = name.substringBeforeLast(".")
 

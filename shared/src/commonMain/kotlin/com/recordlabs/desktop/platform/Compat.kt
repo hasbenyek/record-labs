@@ -9,6 +9,9 @@ package com.recordlabs.desktop.platform
 /** System.currentTimeMillis(). */
 expect fun currentTimeMillis(): Long
 
+/** How far the device's local time is ahead of UTC at [atMs] (summer time included), in ms. */
+expect fun localUtcOffsetMs(atMs: Long): Long
+
 /** System.nanoTime(): only for measuring time between two moments. */
 expect fun nanoTime(): Long
 

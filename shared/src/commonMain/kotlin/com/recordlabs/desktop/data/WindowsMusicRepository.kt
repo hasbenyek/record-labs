@@ -56,6 +56,13 @@ data class GoogleAccountProfile(
 data class GoogleLibrarySnapshot(
     val liked: List<Track>,
     val playlists: List<WindowsPlaylist>,
+    /**
+     * [playlists] is the account's whole list, read as the account (every page of it):
+     * a playlist of the Library linked to the account but not in it was deleted there.
+     */
+    val playlistsComplete: Boolean = false,
+    /** The list holds the account's own "Liked Music" card: it was read as the account. */
+    val accountView: Boolean = false,
 )
 
 class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseable {
@@ -241,7 +248,7 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
         fun String.artistKey() = substringBefore(",").substringBefore("&").substringBefore(" feat").trim().lowercase()
         val played = (accountHistory + history)
         val topArtists = played.map { it.artist }
-            .filter { it.isNotBlank() && !it.equals("YouTube Music", ignoreCase = true) }
+            .filter { it.isNotBlank() && !it.isPlaceholderArtist() }
             .groupingBy { it.artistKey() }.eachCount()
             .entries.filter { it.value >= 2 }
             .sortedByDescending { it.value }
@@ -635,7 +642,7 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
             val videoId = watch["videoId"]?.jsonPrimitive?.contentOrNull ?: return null
             val mediaType = subtitleParts.firstOrNull().orEmpty()
             val details = subtitleParts.drop(1)
-            val artist = details.firstOrNull { !it.looksLikeDurationOrStats() }.orEmpty().ifBlank { "YouTube Music" }
+            val artist = details.firstOrNull { !it.looksLikeDurationOrStats() }.orEmpty().ifBlank { UNKNOWN_ARTIST }
             val album = if (mediaType.equals("Song", true)) {
                 details.drop(1).firstOrNull { !it.looksLikeDurationOrStats() }.orEmpty()
             } else ""
@@ -669,7 +676,73 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
      * is then fetched with [artistTopSongs].
      */
     suspend fun catalogPage(requestedBrowseId: String, kind: String, params: String? = null, expandArtistTopSongs: Boolean = true): CatalogPageData =
-        withContext(IoDispatcher) { catalogPageOnCaller(requestedBrowseId, kind, params, expandArtistTopSongs).withoutExplicit() }
+        withContext(IoDispatcher) {
+            val page = catalogPageOnCaller(requestedBrowseId, kind, params, expandArtistTopSongs)
+            // The account's own (private) playlist read as nobody shows no songs: read again
+            // as the signed-in account.
+            val result = if (kind.equals("Playlist", true) && page.tracks.isEmpty() && WindowsPreferences.googleSession() != null) {
+                runCatching { accountPlaylistTracks(requestedBrowseId) }.getOrNull()?.takeIf { it.first.isNotEmpty() }
+                    ?.let { (tracks, art) ->
+                        page.copy(tracks = tracks, subtitle = page.subtitle.ifBlank { "${tracks.size} songs" }, artworkUrl = page.artworkUrl ?: art)
+                    } ?: page
+            } else page
+            result.withoutExplicit()
+        }
+
+    /**
+     * The songs of the account's playlist [browseId], read as the signed-in account: the
+     * Android app's own client there, else each way of signing (see [accountPostJson])
+     * until one shows songs. Empty when none did.
+     */
+    private suspend fun accountPlaylistTracks(browseId: String): Pair<List<Track>, String?> {
+        val id = if (browseId.startsWith("VL")) browseId else "VL$browseId"
+        val url = "https://music.youtube.com/youtubei/v1/browse?key=$API_KEY"
+        var art: String? = null
+        suspend fun read(post: suspend ((JsonObject) -> String) -> JsonObject): List<Track> {
+            val first = post { context -> buildJsonObject { put("context", context); put("browseId", id) }.toString() }
+            art = art ?: (first.findObjects("musicResponsiveHeaderRenderer").firstOrNull() ?: first.findObjects("musicDetailHeaderRenderer").firstOrNull())
+                ?.bestArtworkUrl()?.takeIf(String::isNotBlank)
+            val root = first.findObjects("musicPlaylistShelfRenderer").firstOrNull() ?: first
+            val tracks = root.findObjects("musicResponsiveListItemRenderer").mapNotNull(::trackFromSearchItem).toMutableList()
+            var continuation = root.findObjects("nextContinuationData").firstNotNullOfOrNull { it.findString("continuation") }
+                ?: root.findObjects("continuationEndpoint").firstNotNullOfOrNull { it.findString("continuation") }
+            var pages = 0
+            while (continuation != null && pages < 10) {
+                val token = continuation
+                val next = runCatching { post { context -> buildJsonObject { put("context", context); put("continuation", token) }.toString() } }.getOrNull() ?: break
+                tracks += next.findObjects("musicResponsiveListItemRenderer").mapNotNull(::trackFromSearchItem)
+                continuation = next.findObjects("nextContinuationData").firstNotNullOfOrNull { it.findString("continuation") }
+                    ?: next.findObjects("continuationEndpoint").firstNotNullOfOrNull { it.findString("continuation") }
+                pages++
+            }
+            return tracks.distinctBy { it.id }
+        }
+        StreamHooks.accountPost?.let { post ->
+            val tracks = runCatching {
+                read { body ->
+                    val fields = Json.parseToJsonElement(body(buildJsonObject {})).jsonObject
+                    Json.parseToJsonElement(post("browse", JsonObject(fields - "context").toString())).jsonObject
+                }
+            }.getOrDefault(emptyList())
+            if (tracks.isNotEmpty()) return tracks to art
+        }
+        val accountId = WindowsPreferences.googleSession()?.dataSyncId?.substringBefore("||")?.trim()?.takeIf { it.length >= 6 }
+        for (form in listOf(accountWriteForm, 1, 2, 3, 0).distinct()) {
+            if (form == 1 && accountId == null) continue
+            val tracks = runCatching {
+                read { body ->
+                    when (form) {
+                        1 -> client.postJson(url, body(clientContext(onBehalfOfUser = accountId)), pageId = false, plainAuthorization = true)
+                        2 -> client.postJson(url, body(clientContext()), pageId = false)
+                        3 -> client.postJson(url, body(clientContext()), pageId = true)
+                        else -> client.postJson(url, body(clientContext()))
+                    }
+                }
+            }.getOrDefault(emptyList())
+            if (tracks.isNotEmpty()) return tracks to art
+        }
+        return emptyList<Track>() to art
+    }
 
     /**
      * An artist's full Top songs list (its "Show All" playlist), saved for the
@@ -860,7 +933,7 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
         val hydratedTracks = tracks.map { track ->
             track.copy(
                 durationMs = track.durationMs.takeIf { it > 0L } ?: albumRowDurations[track.id] ?: 0L,
-                artist = track.artist.takeUnless { it == "YouTube Music" }.orEmpty().ifBlank { pageArtist.ifBlank { "YouTube Music" } },
+                artist = track.artist.takeUnless { it.isPlaceholderArtist() }.orEmpty().ifBlank { pageArtist.ifBlank { UNKNOWN_ARTIST } },
                 album = track.album.ifBlank { if (kind.equals("Album", true)) title else "" },
                 artworkUrl = track.artworkUrl?.takeUnless {
                     it.isBlank() || it.contains("avatar_single_500")
@@ -1480,6 +1553,462 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
         }
     }
 
+    /**
+     * Creates a private playlist on the signed-in YouTube Music account, with [videoIds]
+     * in it, as YouTube Music itself does. Its browse id ("VL" + playlist id), or null
+     * when not signed in or YouTube Music refused it.
+     */
+    /** Why the last playlist could not be made on the account (shown to the user). */
+    @kotlin.concurrent.Volatile
+    var lastPlaylistSyncError: String? = null
+
+    suspend fun createAccountPlaylist(
+        title: String,
+        videoIds: List<String> = emptyList(),
+        description: String = "",
+        privacy: String = "PRIVATE",
+    ): String? =
+        withContext(IoDispatcher) {
+            if (WindowsPreferences.googleSession() == null || title.isBlank()) return@withContext null
+            runCatching {
+                val response = accountPostJson("https://music.youtube.com/youtubei/v1/playlist/create?key=$API_KEY") { context ->
+                    buildJsonObject {
+                        put("context", context)
+                        put("title", title.trim())
+                        put("description", description.trim())
+                        put("privacyStatus", privacy)
+                        if (videoIds.isNotEmpty()) put("videoIds", JsonArray(videoIds.distinct().map(::JsonPrimitive)))
+                    }.toString()
+                }
+                val id = (response["playlistId"] as? JsonPrimitive)?.contentOrNull ?: response.findString("playlistId")
+                if (id.isNullOrBlank()) {
+                    // What YouTube answered, for the message shown (and the log).
+                    lastPlaylistSyncError = if (response.refusedAsSignedOut()) {
+                        val code = (response["error"] as? JsonObject)?.get("code")
+                        "YouTube Music did not accept this sign-in for changes (error $code). Sign out of Google in Settings and sign in again"
+                    } else response.findString("message") ?: response.findString("status") ?: "no playlist id in the answer"
+                    println("Playlist sync: creating \"$title\" refused: $response")
+                    null
+                } else {
+                    lastPlaylistSyncError = null
+                    "VL$id"
+                }
+            }.onFailure { lastPlaylistSyncError = it.message; println("Playlist sync: creating \"$title\" failed: ${it.message}") }.getOrNull()
+        }
+
+    /** Adds [videoIds] to the account's playlist [browseId]; true when YouTube Music took them. */
+    suspend fun addToAccountPlaylist(browseId: String, videoIds: List<String>): Boolean =
+        withContext(IoDispatcher) {
+            if (WindowsPreferences.googleSession() == null || videoIds.isEmpty()) return@withContext false
+            runCatching {
+                val response = accountPostJson("https://music.youtube.com/youtubei/v1/browse/edit_playlist?key=$API_KEY") { context ->
+                    buildJsonObject {
+                        put("context", context)
+                        put("playlistId", browseId.removePrefix("VL"))
+                        put("actions", JsonArray(videoIds.distinct().map { id ->
+                            buildJsonObject {
+                                put("action", "ACTION_ADD_VIDEO")
+                                put("addedVideoId", id)
+                            }
+                        }))
+                    }.toString()
+                }
+                response["error"] == null && response.findString("status") != "STATUS_FAILED"
+            }.onFailure { println("Playlist sync: adding to $browseId failed: ${it.message}") }.getOrDefault(false)
+        }
+
+    /**
+     * The account's playlist [browseId]: a new [title], [description] and [privacy] (each
+     * left as it is when null), as YouTube Music's own "Edit playlist" does. True when
+     * YouTube Music took it (a playlist of someone else cannot be changed).
+     */
+    suspend fun editAccountPlaylist(browseId: String, title: String? = null, description: String? = null, privacy: String? = null): Boolean =
+        withContext(IoDispatcher) {
+            if (WindowsPreferences.googleSession() == null) return@withContext false
+            val actions = buildList {
+                title?.trim()?.takeIf(String::isNotBlank)?.let { add(buildJsonObject { put("action", "ACTION_SET_PLAYLIST_NAME"); put("playlistName", it) }) }
+                description?.let { add(buildJsonObject { put("action", "ACTION_SET_PLAYLIST_DESCRIPTION"); put("playlistDescription", it.trim()) }) }
+                privacy?.let { add(buildJsonObject { put("action", "ACTION_SET_PLAYLIST_PRIVACY"); put("playlistPrivacy", it) }) }
+            }
+            if (actions.isEmpty()) return@withContext true
+            runCatching {
+                val response = accountPostJson("https://music.youtube.com/youtubei/v1/browse/edit_playlist?key=$API_KEY") { context ->
+                    buildJsonObject {
+                        put("context", context)
+                        put("playlistId", browseId.removePrefix("VL"))
+                        put("actions", JsonArray(actions))
+                    }.toString()
+                }
+                response["error"] == null && response.findString("status") != "STATUS_FAILED"
+            }.onFailure { println("Playlist sync: editing $browseId failed: ${it.message}") }.getOrDefault(false)
+        }
+
+    /**
+     * The song in a sound fingerprint ([SongSignatureGenerator]), looked up in the song
+     * recognition service the fingerprint format belongs to (no account or key needed).
+     * Null when the sound matched no song; throws when the service could not be reached.
+     */
+    /** When the recognition service may be asked again (it answers 429 to requests too close together). */
+    @kotlin.concurrent.Volatile private var recognitionQuietUntilMs = 0L
+    @kotlin.concurrent.Volatile private var lastRecognitionMs = 0L
+
+    /**
+     * Asks the song recognition service for [signature]. The service turns away requests
+     * that come too close together (429, at times even well-spaced ones from the same
+     * address): such an answer is waited out (its Retry-After, else 1.5 s and longer each
+     * time) and asked again up to three times, each time as a new device (new ids, another
+     * of the client identities the open-source clients use), so a clear recording is not
+     * lost to a busy moment. Requests are also kept at least 1.2 s apart.
+     */
+    suspend fun recognizeSong(signature: SongSignature): RecognizedSong? = withContext(IoDispatcher) {
+        fun uuid(): String {
+            val hex = "0123456789ABCDEF"
+            val raw = CharArray(32) { hex[kotlin.random.Random.nextInt(16)] }
+            raw[12] = '4'
+            raw[16] = hex[8 + kotlin.random.Random.nextInt(4)]
+            val text = raw.concatToString()
+            return "${text.substring(0, 8)}-${text.substring(8, 12)}-${text.substring(12, 16)}-${text.substring(16, 20)}-${text.substring(20)}"
+        }
+        val userAgents = listOf(
+            "Dalvik/2.1.0 (Linux; U; Android 5.0.2; VS980 4G Build/LRX22G)",
+            "Dalvik/2.1.0 (Linux; U; Android 8.0.0; SM-G930F Build/R16NW)",
+            "Dalvik/2.1.0 (Linux; U; Android 9; SM-G960F Build/PPR1.180610.011)",
+            "Dalvik/2.1.0 (Linux; U; Android 10; Pixel 3 Build/QQ3A.200805.001)",
+            "Dalvik/2.1.0 (Linux; U; Android 11; SM-A515F Build/RP1A.200720.012)",
+            "Dalvik/2.1.0 (Linux; U; Android 12; Pixel 6 Build/SD1A.210817.036)",
+            "Dalvik/2.1.0 (Linux; U; Android 13; SM-S901B Build/TP1A.220624.014)",
+        )
+        val body = buildJsonObject {
+            put("timezone", "UTC")
+            put("signature", buildJsonObject {
+                put("uri", signature.uri)
+                put("samplems", signature.sampleMs)
+            })
+            put("timestamp", currentTimeMillis())
+            put("context", buildJsonObject {})
+            put("geolocation", buildJsonObject {})
+        }.toString()
+        var response: io.ktor.client.statement.HttpResponse? = null
+        var text = ""
+        for (attempt in 0 until 4) {
+            val now = currentTimeMillis()
+            val wait = maxOf(recognitionQuietUntilMs - now, lastRecognitionMs + 1_200L - now)
+            if (wait > 0) kotlinx.coroutines.delay(wait.coerceAtMost(8_000L))
+            lastRecognitionMs = currentTimeMillis()
+            // Every other try as the Android client (as SongRec asks), else as shazamio does.
+            val android = attempt % 2 == 1
+            val url = "https://amp.shazam.com/discovery/v5/en/US/${if (android) "android" else "iphone"}/-/tag/${uuid()}/${uuid()}" +
+                "?sync=true&webv3=true&sampling=true&connected=&shazamapiversion=v3&sharehub=true&hubv5minorversion=v5.1&hidelb=true&video=v3"
+            val answer = runCatching {
+                client.post(url) {
+                    if (!android) {
+                        header("X-Shazam-Platform", "IPHONE")
+                        header("X-Shazam-AppVersion", "14.1.0")
+                        header("Accept-Language", "en")
+                    } else {
+                        header("Content-Language", "en_US")
+                    }
+                    header("Accept", "*/*")
+                    header("User-Agent", userAgents.random())
+                    setBody(io.ktor.http.content.TextContent(body, ContentType.Application.Json))
+                }
+            }
+            val got = answer.getOrNull()
+            if (got == null) {
+                // No answer at all (the network): one more try, then the error itself.
+                if (attempt >= 1) throw answer.exceptionOrNull()!!
+                recognitionQuietUntilMs = currentTimeMillis() + 1_000L
+                continue
+            }
+            response = got
+            val status = got.status.value
+            if (status !in 200..299) {
+                // Busy (429) or failing (5xx): waited out. Anything else (one client identity
+                // refused): straight on to the other.
+                val busy = status == 429 || status >= 500
+                val retryAfter = got.headers["Retry-After"]?.trim()?.toLongOrNull()?.times(1000)
+                val pause = if (busy) (retryAfter ?: (1_500L shl attempt.coerceAtMost(2))).coerceIn(1_000L, 6_000L) else 300L
+                recognitionQuietUntilMs = currentTimeMillis() + pause
+                AppDiagnostics.log("recognize", "service answered $status, asking again in ${pause}ms")
+                continue
+            }
+            text = got.bodyAsText()
+            break
+        }
+        val status = response?.status?.value ?: 0
+        if (status == 429) error("busy")
+        check(status in 200..299) { "the recognition service answered $status" }
+        val answer = Json.parseToJsonElement(text).jsonObject
+        val track = answer["track"] as? JsonObject ?: return@withContext null
+        val title = (track["title"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank) ?: return@withContext null
+        val images = track["images"] as? JsonObject
+        val album = (track["sections"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+            .flatMap { (it["metadata"] as? JsonArray).orEmpty().mapNotNull { m -> m as? JsonObject } }
+            .firstOrNull { (it["title"] as? JsonPrimitive)?.contentOrNull.equals("Album", ignoreCase = true) }
+            ?.let { (it["text"] as? JsonPrimitive)?.contentOrNull }
+        RecognizedSong(
+            title = title,
+            artist = (track["subtitle"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+            album = album.orEmpty(),
+            artworkUrl = ((images?.get("coverarthq") ?: images?.get("coverart")) as? JsonPrimitive)?.contentOrNull,
+        )
+    }
+
+    @kotlin.concurrent.Volatile private var lastCookieRotationMs = 0L
+
+    /**
+     * Has Google refresh the session's timestamp cookies, as a signed-in browser tab does
+     * about every ten minutes: Google stops trusting a session nobody refreshes, the
+     * picture upload first (403 while other requests still went through). The new
+     * cookies are saved. At most every 9 minutes unless [force]; true when refreshed.
+     * Not on Android (its own account client keeps the web view's session).
+     */
+    suspend fun rotateGoogleCookies(force: Boolean = false): Boolean = withContext(IoDispatcher) {
+        if (StreamHooks.accountPost != null) return@withContext false
+        val session = WindowsPreferences.googleSession() ?: return@withContext false
+        val now = currentTimeMillis()
+        if (!force && now - lastCookieRotationMs < 9 * 60_000L) return@withContext false
+        lastCookieRotationMs = now
+        runCatching {
+            val response = client.post("https://accounts.youtube.com/RotateCookies") {
+                header("Origin", "https://accounts.youtube.com")
+                header("User-Agent", DEFAULT_STREAM_USER_AGENT)
+                header("Cookie", session.cookie)
+                setBody(io.ktor.http.content.TextContent("[000,\"-0000000000000000000\"]", ContentType.Application.Json))
+            }
+            val fresh = response.headers.getAll("Set-Cookie").orEmpty()
+            AppDiagnostics.log("account", "RotateCookies: ${response.status.value}, ${fresh.size} cookies")
+            if (fresh.isEmpty()) return@runCatching false
+            val cookies = LinkedHashMap<String, String>()
+            session.cookie.split(';').map(String::trim).filter { '=' in it }.forEach { cookies[it.substringBefore('=')] = it.substringAfter('=') }
+            fresh.forEach { line ->
+                val pair = line.substringBefore(';').trim()
+                val name = pair.substringBefore('=', "").trim()
+                val value = pair.substringAfter('=', "")
+                if (name.isNotEmpty() && value.isNotEmpty() && !line.contains("Max-Age=0", ignoreCase = true)) cookies[name] = value
+            }
+            WindowsPreferences.updateGoogleCookie(cookies.entries.joinToString("; ") { "${it.key}=${it.value}" })
+            true
+        }.getOrElse { AppDiagnostics.log("account", "RotateCookies failed: ${it.message}"); false }
+    }
+
+    /** One edit of the account's playlist [browseId]: YouTube's answer (it says STATUS_SUCCEEDED when made). */
+    private suspend fun editAccountPlaylistAnswer(browseId: String, action: JsonObject): JsonObject =
+        accountPostJson("https://music.youtube.com/youtubei/v1/browse/edit_playlist?key=$API_KEY") { context ->
+            buildJsonObject {
+                put("context", context)
+                put("playlistId", browseId.removePrefix("VL"))
+                put("actions", JsonArray(listOf(action)))
+            }.toString()
+        }
+
+    /** Why YouTube turned an edit down, from its answer (null when it was made). */
+    private fun JsonObject.editRefusal(): String? {
+        if (this["error"] == null && findString("status") == "STATUS_SUCCEEDED") return null
+        return (this["error"] as? JsonObject)?.findString("message") ?: findString("message") ?: findString("status") ?: "YouTube did not make the change"
+    }
+
+    /**
+     * Makes [image] (JPEG or PNG) the cover of the account's playlist [browseId], as YouTube
+     * Music's "Edit playlist > Upload photo" does: the picture goes up through Google's
+     * resumable upload, then the playlist is set to it. Null when done, else why not.
+     */
+    suspend fun setAccountPlaylistCover(browseId: String, image: ByteArray): String? = withContext(IoDispatcher) {
+        WindowsPreferences.googleSession() ?: return@withContext "Sign in with Google to change the cover"
+        // Android: the original Android app's own upload.
+        StreamHooks.uploadPlaylistCover?.let { upload ->
+            val refusal = upload(browseId, image) ?: return@withContext null
+            AppDiagnostics.log("account", "playlist cover (Android client): $refusal")
+        }
+        // A fresh session first (Google refused uploads from a stale one), and once more,
+        // forced, when the upload is refused all the same.
+        rotateGoogleCookies()
+        val first = uploadAccountPlaylistCover(browseId, image)
+        if (first == null || !first.contains("refused the upload")) return@withContext first
+        if (!rotateGoogleCookies(force = true)) return@withContext first
+        uploadAccountPlaylistCover(browseId, image)
+    }
+
+    private suspend fun uploadAccountPlaylistCover(browseId: String, image: ByteArray): String? {
+        val session = WindowsPreferences.googleSession() ?: return "Sign in with Google to change the cover"
+        return runCatching {
+            val uploadUrl = "https://music.youtube.com/playlist_image_upload/playlist_custom_thumbnail"
+            /*
+             * The ways the upload is signed, tried in turn while Google answers 401/403
+             * (the app's usual headers were answered 403): first exactly as the original
+             * Android app's client does it (no Origin, account or page id headers, one
+             * SAPISIDHASH, JSON content type), then the website's headers without the page
+             * id, then with it.
+             */
+            fun io.ktor.client.request.HttpRequestBuilder.signed(style: Int) {
+                header("X-Origin", "https://music.youtube.com")
+                header("Referer", "https://music.youtube.com/")
+                header("User-Agent", if (style == 0) "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0" else DEFAULT_STREAM_USER_AGENT)
+                header("X-YouTube-Client-Name", "67")
+                header("X-YouTube-Client-Version", CLIENT_VERSION)
+                header("Cookie", session.cookie)
+                if (session.visitorData.isNotBlank()) header("X-Goog-Visitor-Id", session.visitorData)
+                if (style == 0) {
+                    header("X-Goog-Api-Format-Version", "1")
+                    header("Authorization", session.sapisidHash(plain = true))
+                } else {
+                    header("Origin", "https://music.youtube.com")
+                    header("Authorization", session.sapisidHash())
+                    header("X-Goog-AuthUser", "0")
+                    if (style == 2 && session.dataSyncId.isNotBlank()) header("X-Goog-PageId", session.dataSyncId)
+                }
+            }
+            var text: String? = null
+            var lastStatus = 0
+            styles@ for (style in 0..2) {
+                val started = client.post(uploadUrl) {
+                    signed(style)
+                    header("X-Goog-Upload-Command", "start")
+                    header("X-Goog-Upload-Protocol", "resumable")
+                    header("X-Goog-Upload-Header-Content-Length", image.size.toString())
+                    setBody(io.ktor.http.content.TextContent("", if (style == 0) ContentType.Application.Json else ContentType.Application.FormUrlEncoded.withParameter("charset", "utf-8")))
+                }
+                lastStatus = started.status.value
+                if (lastStatus !in 200..299) {
+                    println("Playlist cover: upload start (style $style) answered $lastStatus")
+                    if (lastStatus == 401 || lastStatus == 403) continue@styles else break@styles
+                }
+                val target = started.headers["X-Goog-Upload-URL"]
+                    ?: started.headers["X-GUploader-UploadID"]?.let { "$uploadUrl?upload_id=$it&upload_protocol=resumable" }
+                    ?: error("the upload gave no address")
+                // Google takes the picture as plain bytes; labelled image/jpeg it answered 415.
+                val labels: List<ContentType?> = if (style == 0) listOf(ContentType.Application.Json, null) else listOf(null, ContentType.Application.OctetStream)
+                for (label in labels) {
+                    val sent = client.post(target) {
+                        signed(style)
+                        header("X-Goog-Upload-Command", "upload, finalize")
+                        header("X-Goog-Upload-Offset", "0")
+                        setBody(io.ktor.http.content.ByteArrayContent(image, label))
+                    }
+                    lastStatus = sent.status.value
+                    if (lastStatus in 200..299) { text = sent.bodyAsText(); break@styles }
+                    println("Playlist cover: upload (style $style, ${label ?: "plain bytes"}) answered $lastStatus")
+                    if (lastStatus != 415 && lastStatus != 400) break
+                }
+            }
+            check(text != null) { if (lastStatus == 401 || lastStatus == 403) "YouTube refused the upload ($lastStatus)" else "the picture was not taken ($lastStatus)" }
+            val blob = runCatching { Json.parseToJsonElement(text).jsonObject["encryptedBlobId"]?.jsonPrimitive?.contentOrNull }.getOrNull()
+                ?: error("the upload gave no picture id")
+            val answer = editAccountPlaylistAnswer(browseId, buildJsonObject {
+                put("action", "ACTION_SET_CUSTOM_THUMBNAIL")
+                put("addedCustomThumbnail", buildJsonObject {
+                    put("imageKey", playlistCoverKey())
+                    put("playlistScottyEncryptedBlobId", blob)
+                })
+            })
+            answer.editRefusal()?.let { refusal ->
+                println("Playlist cover: refused: $answer")
+                // YouTube only takes custom covers from accounts with a verified phone number.
+                return@runCatching "$refusal (YouTube only takes your own covers from accounts with a verified phone number)"
+            }
+            null
+        }.getOrElse { println("Playlist cover: failed: ${it.message}"); it.message ?: "the cover could not be uploaded" }
+    }
+
+    /** Takes the own cover off the account's playlist [browseId] (YouTube shows its collage again). Null when done. */
+    suspend fun removeAccountPlaylistCover(browseId: String): String? = withContext(IoDispatcher) {
+        if (WindowsPreferences.googleSession() == null) return@withContext "Sign in with Google to change the cover"
+        runCatching {
+            editAccountPlaylistAnswer(browseId, buildJsonObject {
+                put("action", "ACTION_REMOVE_CUSTOM_THUMBNAIL")
+                put("deletedCustomThumbnail", playlistCoverKey())
+            }).editRefusal()
+        }.getOrElse { it.message ?: "the cover could not be removed" }
+    }
+
+    private fun playlistCoverKey(): JsonObject = buildJsonObject {
+        put("name", "studio_square_thumbnail")
+        put("type", "PLAYLIST_IMAGE_TYPE_CUSTOM_THUMBNAIL")
+    }
+
+    /**
+     * YouTube Music's "Collaborate": turns collaboration on for the account's playlist
+     * [browseId] and gives a new invite link (whoever opens it can add songs), or the
+     * reason it could not. A private playlist must be made unlisted or public first.
+     */
+    suspend fun inviteCollaborators(browseId: String): Result<String> = withContext(IoDispatcher) {
+        if (WindowsPreferences.googleSession() == null) return@withContext Result.failure(IllegalStateException("Sign in with Google to collaborate"))
+        runCatching {
+            val answer = editAccountPlaylistAnswer(browseId, buildJsonObject { put("action", "ACTION_CREATE_COLLABORATION_INVITE_LINK") })
+            val link = answer.findString("collaborationInviteLink")?.takeIf { it.startsWith("https://") }
+            if (link == null) {
+                println("Playlist collaboration: refused: $answer")
+                error(answer.editRefusal() ?: "YouTube gave no invite link")
+            }
+            link
+        }
+    }
+
+    /** Turns collaboration off for [browseId] (its invite links stop working). Null when done. */
+    suspend fun stopCollaboration(browseId: String): String? = withContext(IoDispatcher) {
+        if (WindowsPreferences.googleSession() == null) return@withContext "Sign in with Google to collaborate"
+        runCatching {
+            editAccountPlaylistAnswer(browseId, buildJsonObject {
+                put("action", "ACTION_SET_CLOSED_TO_CONTRIBUTIONS")
+                put("closedToContributions", true)
+            }).editRefusal()
+        }.getOrElse { it.message ?: "collaboration could not be turned off" }
+    }
+
+    /**
+     * A public web page as text, with no account cookies (Playlists Migration reads the
+     * playlist pages people share from Spotify, Apple Music and Deezer).
+     */
+    suspend fun fetchPublicPage(url: String): String = withContext(IoDispatcher) {
+        client.get(url) {
+            header("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
+            header("Accept-Language", "en-US,en;q=0.9")
+            header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
+        }.bodyAsText()
+    }
+
+    /** Deletes the account's playlist [browseId] (only the account's own). */
+    suspend fun deleteAccountPlaylist(browseId: String): Boolean = withContext(IoDispatcher) {
+        if (WindowsPreferences.googleSession() == null) return@withContext false
+        runCatching {
+            val response = accountPostJson("https://music.youtube.com/youtubei/v1/playlist/delete?key=$API_KEY") { context ->
+                buildJsonObject {
+                    put("context", context)
+                    put("playlistId", browseId.removePrefix("VL"))
+                }.toString()
+            }
+            response["error"] == null
+        }.onFailure { println("Playlist sync: deleting $browseId failed: ${it.message}") }.getOrDefault(false)
+    }
+
+    /**
+     * Whether the account's playlist [browseId] still exists, asked of YouTube Music about
+     * that playlist itself, as the account: false only when it says the playlist does not
+     * exist (deleted on YouTube Music or from another device), null when it is not sure
+     * (no answer, or a page it would not show).
+     */
+    suspend fun accountPlaylistExists(browseId: String): Boolean? = withContext(IoDispatcher) {
+        if (WindowsPreferences.googleSession() == null) return@withContext null
+        val id = if (browseId.startsWith("VL")) browseId else "VL$browseId"
+        fun JsonObject.showsPlaylist() = listOf(
+            "musicResponsiveHeaderRenderer", "musicEditablePlaylistDetailHeaderRenderer", "musicDetailHeaderRenderer", "musicPlaylistShelfRenderer",
+        ).any { findObjects(it).isNotEmpty() }
+        runCatching {
+            val answer = accountPostJson("https://music.youtube.com/youtubei/v1/browse?key=$API_KEY", accept = { it.showsPlaylist() }) { context ->
+                buildJsonObject { put("context", context); put("browseId", id) }.toString()
+            }
+            if (answer.showsPlaylist()) return@runCatching true
+            val error = answer["error"] as? JsonObject
+            val code = (error?.get("code") as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+            val status = (error?.get("status") as? JsonPrimitive)?.contentOrNull.orEmpty()
+            if (code == 404 || status == "NOT_FOUND") return@runCatching false
+            val alerts = answer.findObjects("alertRenderer").joinToString(" ") { it.toString() }.lowercase()
+            val gone = listOf("does not exist", "doesn't exist", "doesn\\u0027t exist", "tidak ada", "not found").any { it in alerts }
+            AppDiagnostics.log("account", "playlist $id: ${if (gone) "does not exist" else "unsure"} (${code ?: "-"} ${alerts.take(160)})")
+            if (gone) false else null
+        }.getOrNull()
+    }
+
     /** Uses the same account browse ids as Android's SyncUtils/AccountViewModel. */
     suspend fun googleLibrary(): GoogleLibrarySnapshot =
         withContext(IoDispatcher) { googleLibraryOnCaller() }
@@ -1495,19 +2024,65 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
         }
         val playlists = async {
             runCatching {
-                val response = client.postJson(
-                    "https://music.youtube.com/youtubei/v1/browse?key=$API_KEY",
-                    browseBody(browseId = "FEmusic_liked_playlists"),
-                )
-                response.catalogItems()
-                    .filter { it.subtitle.contains("Playlist", true) }
+                val url = "https://music.youtube.com/youtubei/v1/browse?key=$API_KEY"
+                // An answer without a single playlist card is the signed-out page (the account
+                // always has at least Liked Music there): read again the other ways.
+                val first = accountPostJson(url, accept = { answer -> answer.catalogItems().any { it.browseId.startsWith("VL") } }) { context ->
+                    buildJsonObject { put("context", context); put("browseId", "FEmusic_liked_playlists") }.toString()
+                }
+                val items = first.catalogItems().toMutableList()
+                // The account's own list: it always has the account's "Liked Music" card
+                // (the signed-out page has none).
+                val accountView = items.any { it.browseId == "VLLM" || it.browseId == "LM" }
+                var complete = items.any { it.browseId.startsWith("VL") }
+                // The rest of a long list: only the grid's own next page (other tokens on the
+                // page, such as the sort menu's, are not more playlists).
+                fun JsonObject.nextPage(): String? {
+                    val grid = findObjects("gridRenderer").firstOrNull() ?: findObjects("gridContinuation").firstOrNull() ?: return null
+                    return grid.findObjects("nextContinuationData").firstNotNullOfOrNull { it.findString("continuation") }
+                        ?: grid.findObjects("continuationItemRenderer").firstNotNullOfOrNull { it.findString("token") }
+                }
+                // A short first page is the whole list (pages hold far more than 20): a token
+                // there is not more playlists.
+                var token = if (items.count { it.browseId.startsWith("VL") } < 20) null else first.nextPage()
+                val seenTokens = HashSet<String>()
+                var pages = 0
+                while (complete && token != null) {
+                    if (pages++ >= 20) { complete = false; break }
+                    if (!seenTokens.add(token)) break
+                    val page = token
+                    val next = runCatching {
+                        accountPostJson(url) { context -> buildJsonObject { put("context", context); put("continuation", page) }.toString() }
+                    }.getOrNull()
+                    if (next == null || next["error"] != null) { complete = false; break }
+                    val more = next.catalogItems()
+                    if (more.none { it.browseId.startsWith("VL") }) break
+                    items += more
+                    token = next.nextPage()
+                }
+                AppDiagnostics.log("account", "library playlists: ${items.count { it.browseId.startsWith("VL") }} read, complete=$complete, account=$accountView")
+                // Every playlist card ("VL…"): the account's own read "Name • 12 tracks", without
+                // the word "Playlist" they were picked by (so they never came over).
+                // "Episodes for later" (VLSE) is the podcasts' list, not a playlist.
+                items
+                    .filter { (it.browseId.startsWith("VL") || it.subtitle.contains("Playlist", true)) && it.browseId != "VLSE" }
                     .distinctBy { it.browseId }
-                    .map { item -> WindowsPlaylist(item.title, browseId = item.browseId) }
-            }.getOrDefault(emptyList())
+                    .map { item ->
+                        WindowsPlaylist(
+                            item.title, browseId = item.browseId, coverUrl = item.artworkUrl?.takeIf(String::isNotBlank),
+                            // "Hasbi • 12 tracks" / "Playlist • 1,204 songs".
+                            remoteCount = Regex("""(\d[\d.,]*)\s+(?:songs?|tracks?|lagu)""", RegexOption.IGNORE_CASE).find(item.subtitle)
+                                ?.groupValues?.get(1)?.filter(Char::isDigit)?.toIntOrNull(),
+                        )
+                    } to (complete to accountView)
+            }.getOrDefault(emptyList<WindowsPlaylist>() to (false to false))
         }
+        val (accountPlaylists, readState) = playlists.await()
         GoogleLibrarySnapshot(
             liked = (likedSongs.await() + librarySongs.await()).distinctBy { it.id },
-            playlists = playlists.await(),
+            playlists = accountPlaylists,
+            playlistsComplete = readState.first,
+            accountView = readState.second,
         )
     }
 
@@ -1828,7 +2403,7 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
         }
         fun String.key() = lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
         // The row's own artist (e.g. on compilations), else the album artist.
-        val artist = track.artist.takeUnless { it.isBlank() || it == "YouTube Music" } ?: albumArtist
+        val artist = track.artist.takeUnless { it.isBlank() || it.isPlaceholderArtist() } ?: albumArtist
         val title = track.title.key()
         val artistKey = artist.key()
         // Without an artist a title alone could match someone else's song.
@@ -1871,6 +2446,39 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
                 artworkUrl = candidate.artworkUrl?.takeUnless { it.isBlank() || it.contains("avatar_single_500") } ?: track.artworkUrl,
             )
         }
+    }
+
+    /** The song's loudness in a player answer (Settings > Player and audio > Normalize volume). */
+    private fun recordLoudness(videoId: String, response: JsonObject) {
+        val audio = (response["playerConfig"] as? JsonObject)?.get("audioConfig") as? JsonObject ?: return
+        val db = (audio["loudnessDb"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()
+            ?: (audio["perceptualLoudnessDb"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()
+        TrackLoudness.record(videoId, db)
+    }
+
+    /** [videoId]'s loudness from a small player request (when its stream came from elsewhere). */
+    suspend fun fetchLoudness(videoId: String): Double? = withContext(IoDispatcher) {
+        runCatching {
+            val client = PLAYBACK_CLIENTS.firstOrNull { it.name == "VISIONOS" } ?: PLAYBACK_CLIENTS.firstOrNull() ?: return@runCatching null
+            val visitorData = playbackVisitorData() ?: return@runCatching null
+            val extras = client.contextExtras.takeIf { it.isNotBlank() }?.let { ",$it" }.orEmpty()
+            val bodyStr = """{"context":{"client":{"clientName":"${client.name}","clientVersion":"${client.version}","hl":"en","gl":"US"$extras,"visitorData":${JsonPrimitive(visitorData)}}},"videoId":"$videoId","contentCheckOk":true,"racyCheckOk":true}"""
+            val request = OkRequest.Builder()
+                .url("https://music.youtube.com/youtubei/v1/player?prettyPrint=false")
+                .header("Content-Type", "application/json")
+                .header("User-Agent", client.userAgent)
+                .header("X-YouTube-Client-Name", client.id)
+                .header("X-YouTube-Client-Version", client.version)
+                .header("X-Goog-Visitor-Id", visitorData)
+                .header("Origin", "https://music.youtube.com")
+                .post(bodyStr.toOkBody("application/json"))
+                .build()
+            val response = httpClient.newCall(request).execute().use { it.body?.string() }
+                ?.let { Json.parseToJsonElement(it).jsonObject } ?: return@runCatching null
+            if (!response.isPlayerFor(videoId)) return@runCatching null
+            recordLoudness(videoId, response)
+            TrackLoudness.of(videoId)
+        }.getOrNull()
     }
 
     /** Resolves a playable progressive/adaptive audio URL through the InnerTube player endpoint. */
@@ -2726,6 +3334,7 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
             println("[stream] $videoId: ${playbackClient.name} answered for another video; skipped")
             return@runCatching null
         }
+        recordLoudness(videoId, response)
         if (anonymousVisitorData == null) {
             // Every player response carries a fresh anonymous visitor id; keep one
             // so VISIONOS still works if the YouTube Music page could not be read.
@@ -2827,7 +3436,7 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
             "episode" -> metadata.lastOrNull()
             "song", "video" -> metadata.firstOrNull { !it.looksLikeDurationOrStats() }
             else -> subtitleParts.firstOrNull()
-        }.orEmpty().ifBlank { fallbackArtist }.ifBlank { "YouTube Music" }
+        }.orEmpty().ifBlank { fallbackArtist }.ifBlank { UNKNOWN_ARTIST }
         val streams = flexStreams ?: ""
         val candidateAlbum = flexAlbum ?: if (mediaType in setOf("song", "video")) {
             metadata.dropWhile { it != artist }.drop(1).firstOrNull { !it.looksLikeDurationOrStats() }.orEmpty()
@@ -2875,7 +3484,7 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
         val artist = byline.substringBefore("•").trim()
             .ifBlank { item.findString("artist").orEmpty() }
             .ifBlank { item.findString("byline").orEmpty() }
-            .ifBlank { "YouTube Music" }
+            .ifBlank { UNKNOWN_ARTIST }
         val artwork = item.bestArtworkUrl() ?: "https://music.youtube.com/img/avatar_single_500.png"
         val durationText = item.findString("lengthText") ?: ""
         val explicit = item.toString().contains("MUSIC_EXPLICIT_BADGE")
@@ -3074,7 +3683,7 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
         val parts = subtitle.split("•").map(String::trim).filter(String::isNotBlank)
         val mediaTypes = setOf("song", "video", "single", "ep", "episode", "music video")
         val artist = parts.firstOrNull { it.lowercase() !in mediaTypes && !it.looksLikeDurationOrStats() }
-            .orEmpty().ifBlank { "YouTube Music" }
+            .orEmpty().ifBlank { UNKNOWN_ARTIST }
         val artworkUrl = item.bestArtworkUrl() ?: "https://music.youtube.com/img/avatar_single_500.png"
         val explicit = item.toString().contains("MUSIC_EXPLICIT_BADGE")
         return Track(
@@ -3257,7 +3866,16 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
         else -> emptyList()
     }
 
-    private suspend fun HttpClient.postJson(url: String, body: String, timeoutMs: Long? = null, withAccount: Boolean = true): JsonObject {
+    private suspend fun HttpClient.postJson(
+        url: String,
+        body: String,
+        timeoutMs: Long? = null,
+        withAccount: Boolean = true,
+        /** null: as Settings has it (googleUsePageId); false: never sent. */
+        pageId: Boolean? = null,
+        /** Only the SAPISIDHASH (as the Android app's account client sends it). */
+        plainAuthorization: Boolean = false,
+    ): JsonObject {
         var lastFailure: Throwable? = null
         repeat(2) { attempt ->
             try {
@@ -3279,11 +3897,11 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
                     header("X-YouTube-Client-Version", CLIENT_VERSION)
                     WindowsPreferences.googleSession()?.takeIf { withAccount }?.let { session ->
                         header("Cookie", session.cookie)
-                        header("Authorization", session.sapisidHash())
+                        header("Authorization", session.sapisidHash(plain = plainAuthorization))
                         header("X-Goog-AuthUser", "0")
                         if (session.visitorData.isNotBlank()) header("X-Goog-Visitor-Id", session.visitorData)
                         // The account's page id: only while YouTube Music accepts it (see validateGoogleSession).
-                        if (session.dataSyncId.isNotBlank() && WindowsPreferences.googleUsePageId()) header("X-Goog-PageId", session.dataSyncId)
+                        if (session.dataSyncId.isNotBlank() && (pageId ?: WindowsPreferences.googleUsePageId())) header("X-Goog-PageId", session.dataSyncId)
                     }
                     setBody(body)
                 }.body()
@@ -3295,7 +3913,83 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
         throw lastFailure ?: IllegalStateException("YouTube Music request failed")
     }
 
-    private fun clientContext(): JsonObject = buildJsonObject {
+    /**
+     * How the account's changes (playlists) are sent so YouTube Music takes them as the
+     * signed-in account; learnt from the first that works (see [accountPostJson]).
+     */
+    @kotlin.concurrent.Volatile private var accountWriteForm = 0
+
+    /** YouTube's answer says the request was not taken as signed in (or not allowed). */
+    private fun JsonObject.refusedAsSignedOut(): Boolean {
+        val error = this["error"] as? JsonObject ?: return false
+        val code = (error["code"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+        val status = (error["status"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        return code == 401 || code == 403 || status == "UNAUTHENTICATED" || status == "PERMISSION_DENIED"
+    }
+
+    /**
+     * A request made as the signed-in account (creating, changing or listing its playlists).
+     * Sessions differ in what YouTube accepts: the app's usual form (the page id header) was
+     * answered "not signed in" for playlist changes on some, while the Android app's own
+     * account client (no page id header, the account named in the request instead) worked.
+     * Each form is tried in turn when YouTube answers signed out, and the one that worked is
+     * kept for the next requests. [body] builds the request for the context it is given.
+     */
+    private suspend fun accountPostJson(
+        url: String,
+        /**
+         * Whether an answer is what the account would see. A read (the Library's playlists)
+         * not taken as the account comes back as an empty page, not an error: the next way
+         * of signing is tried then too.
+         */
+        accept: (JsonObject) -> Boolean = { true },
+        body: (JsonObject) -> String,
+    ): JsonObject {
+        // Android: the original Android app's own account client, which YouTube Music takes
+        // as the account there (these requests from here were not).
+        StreamHooks.accountPost?.let { post ->
+            val endpoint = url.substringAfter("/youtubei/v1/").substringBefore('?')
+            val fields = runCatching { Json.parseToJsonElement(body(buildJsonObject {})).jsonObject }.getOrNull()
+            if (fields != null) {
+                val answer = runCatching { Json.parseToJsonElement(post(endpoint, JsonObject(fields - "context").toString())).jsonObject }
+                    .onFailure { AppDiagnostics.log("account", "Android account client failed for $endpoint: ${it.message}") }
+                    .getOrNull()
+                if (answer != null && !answer.refusedAsSignedOut() && accept(answer)) return answer
+                if (answer != null) AppDiagnostics.log("account", "Android account client refused for $endpoint: ${(answer["error"] as? JsonObject)?.get("code")}")
+            }
+        }
+        val session = WindowsPreferences.googleSession()
+        val accountId = session?.dataSyncId?.substringBefore("||")?.trim()?.takeIf { it.length >= 6 }
+        val forms = listOf(0, 1, 2, 3)
+        var last: JsonObject? = null
+        for (offset in forms.indices) {
+            val form = forms[(accountWriteForm + offset) % forms.size]
+            if (form == 1 && accountId == null) continue
+            val response = when (form) {
+                // As the app sends its other requests.
+                0 -> client.postJson(url, body(clientContext()))
+                // As the Android app's account client: no page id, the account in the context.
+                1 -> client.postJson(url, body(clientContext(onBehalfOfUser = accountId)), pageId = false, plainAuthorization = true)
+                // No page id at all.
+                2 -> client.postJson(url, body(clientContext()), pageId = false)
+                // The page id always sent.
+                else -> client.postJson(url, body(clientContext()), pageId = true)
+            }
+            if (!response.refusedAsSignedOut() && accept(response)) {
+                if (form != accountWriteForm) AppDiagnostics.log("account", "playlist requests: form $form accepted (form $accountWriteForm was refused)")
+                accountWriteForm = form
+                return response
+            }
+            // An answer that was not refused is kept over a refusal.
+            if (last == null || last.refusedAsSignedOut() || !response.refusedAsSignedOut()) last = response
+        }
+        val error = last?.get("error") as? JsonObject
+        AppDiagnostics.log("account", "playlist request refused in every form: ${error?.get("code")}/${error?.get("status")}")
+        return last ?: buildJsonObject {}
+    }
+
+    private fun clientContext(onBehalfOfUser: String? = null): JsonObject = buildJsonObject {
+        onBehalfOfUser?.let { id -> put("user", buildJsonObject { put("onBehalfOfUser", id) }) }
         put("client", buildJsonObject {
             put("clientName", "WEB_REMIX")
             put("clientVersion", CLIENT_VERSION)
@@ -3306,7 +4000,7 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
         })
     }
 
-    private fun WindowsPreferences.GoogleSession.sapisidHash(origin: String = "https://music.youtube.com"): String {
+    private fun WindowsPreferences.GoogleSession.sapisidHash(origin: String = "https://music.youtube.com", plain: Boolean = false): String {
         fun cookieValue(name: String) = cookie.split(';').map(String::trim)
             .firstOrNull { it.startsWith("$name=") }
             ?.substringAfter('=')
@@ -3314,6 +4008,7 @@ class WindowsMusicRepository : CatalogRepository, LyricsRepository, AutoCloseabl
         fun hash(secret: String) = digestHex("sha-1", "$timestamp $secret $origin".encodeToByteArray())
         // As the YouTube Music website sends it: the first- and third-party variants too
         // (some sessions are only accepted with them).
+        if (plain) return "SAPISIDHASH ${timestamp}_${hash(cookieValue("SAPISID").orEmpty())}"
         return buildList {
             add("SAPISIDHASH ${timestamp}_${hash(cookieValue("SAPISID").orEmpty())}")
             cookieValue("__Secure-1PAPISID")?.takeIf(String::isNotBlank)?.let { add("SAPISID1PHASH ${timestamp}_${hash(it)}") }

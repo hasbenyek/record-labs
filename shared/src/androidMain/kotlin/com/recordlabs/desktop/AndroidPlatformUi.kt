@@ -195,7 +195,7 @@ private fun AndroidTrackArtwork(
 }
 
 @Composable
-actual fun GoogleLoginView(onAuthenticated: () -> Unit) = AndroidGoogleLogin(onAuthenticated)
+actual fun GoogleLoginView(onBack: () -> Unit, onAuthenticated: () -> Unit) = AndroidGoogleLogin(onBack, onAuthenticated)
 
 @Composable
 actual fun PlatformBackHandler(onBack: () -> Boolean) {

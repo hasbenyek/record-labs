@@ -181,6 +181,13 @@ object WindowsPreferences {
         runCatching { preferences.flush() }
     }
 
+    /** The session's cookies refreshed by Google (RotateCookies), the rest of the session as it is. */
+    fun updateGoogleCookie(cookie: String) {
+        if (preferences.get("googleCookie", "").isBlank()) return
+        preferences.put("googleCookie", cookie)
+        runCatching { preferences.flush() }
+    }
+
     /** Whether requests carry the account's page id (X-Goog-PageId); turned off when YouTube Music refuses it. */
     fun googleUsePageId(): Boolean = preferences.getBoolean("googleUsePageId", true)
     fun setGoogleUsePageId(value: Boolean) = preferences.putBoolean("googleUsePageId", value)

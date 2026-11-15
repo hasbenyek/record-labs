@@ -62,6 +62,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
@@ -385,14 +386,19 @@ internal fun PortraitBottomBar(
         if (remote != null) {
             // Playing on another device (Connect), as Apple Music shows AirPlay: a wide
             // capsule with this device on the left and the one playing on the right.
-            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                BouncyIconButton(onClick = onDevices, modifier = Modifier.width(112.dp).height(54.dp)) {
+            // Pressed or hovered, the capsule itself lights (in its own shape): the round
+            // highlight of the single Devices button showed behind it instead.
+            Box(Modifier.weight(1f).height(54.dp), contentAlignment = Alignment.Center) {
+                PillPressScale(onDevices) { interaction, scale ->
                     Row(
                         Modifier
+                            .graphicsLayer { scaleX = scale(); scaleY = scale() }
                             .width(104.dp)
                             .height(36.dp)
                             .clip(RoundedCornerShape(50))
-                            .background(Color.White.copy(alpha = 0.16f)),
+                            .background(Color.White.copy(alpha = 0.16f))
+                            .clickable(interactionSource = interaction, indication = androidx.compose.foundation.LocalIndication.current, onClick = onDevices)
+                            .semantics { contentDescription = "Connected devices" },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Box(
@@ -454,10 +460,47 @@ internal fun PortraitBottomBar(
 }
 
 /** The device playing instead of this one (Record Labs Connect), or null; set by the app window. */
+/** Record Labs' orange (its icon's): play/pause while another device plays (Connect). */
+internal val RemotePlaybackOrange = androidx.compose.ui.graphics.Color(0xFFEB6235)
+
+@androidx.compose.runtime.Composable
+internal fun playPauseTint(): androidx.compose.ui.graphics.Color =
+    if (ConnectOutput.remoteName != null) RemotePlaybackOrange else androidx.compose.ui.graphics.Color.White
+
 internal object ConnectOutput {
     var remoteName by androidx.compose.runtime.mutableStateOf<String?>(null)
     /** The device playing is a phone (iPhone, Android), not a computer. */
     var remoteIsPhone by androidx.compose.runtime.mutableStateOf(false)
+}
+
+/**
+ * The sink-and-bounce of the round buttons (BouncyIconButton) for a pill drawn by [content]
+ * itself: it gets the interaction source to click with and the scale to draw at.
+ */
+@Composable
+private fun PillPressScale(
+    @Suppress("UNUSED_PARAMETER") onClick: () -> Unit,
+    content: @Composable (androidx.compose.foundation.interaction.MutableInteractionSource, () -> Float) -> Unit,
+) {
+    val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val scale = remember { androidx.compose.animation.core.Animatable(1f) }
+    LaunchedEffect(interaction) {
+        var bounce: kotlinx.coroutines.Job? = null
+        interaction.interactions.collect { event ->
+            when (event) {
+                is androidx.compose.foundation.interaction.PressInteraction.Press -> {
+                    bounce?.cancel()
+                    bounce = launch { scale.animateTo(0.92f, androidx.compose.animation.core.spring(dampingRatio = 1f, stiffness = 1_400f)) }
+                }
+                is androidx.compose.foundation.interaction.PressInteraction.Release,
+                is androidx.compose.foundation.interaction.PressInteraction.Cancel -> {
+                    bounce?.cancel()
+                    bounce = launch { scale.animateTo(1f, androidx.compose.animation.core.spring(dampingRatio = 0.38f, stiffness = 520f)) }
+                }
+            }
+        }
+    }
+    content(interaction) { scale.value }
 }
 
 /** Rounded square above the seek bar on the lyrics page: lyrics translation on / off. */
@@ -627,8 +670,14 @@ internal fun PortraitQueuePanel(
     val visual = remember { mutableStateOf(upcoming) }
     LaunchedEffect(upcoming, reorder.moving) { if (!reorder.moving) visual.value = upcoming }
     val scope = rememberCoroutineScope()
-    // A new song (or a history entry played): back to the song playing.
-    LaunchedEffect(track.id) { list.scrollToItem(nowIndex) }
+    // The list's height, and the song playing's block: the list always has room below it
+    // for that block to stand at the top (with nothing or little up next, the list ended
+    // early and the history slid down into view above it).
+    val viewportHeight by androidx.compose.runtime.remember { androidx.compose.runtime.derivedStateOf { list.layoutInfo.viewportSize.height } }
+    var nowHeightPx by remember { mutableStateOf(0) }
+    var emptyHeightPx by remember { mutableStateOf(0) }
+    // A new song (or a history entry played), or the list just measured: back to the song playing.
+    LaunchedEffect(track.id, viewportHeight > 0) { list.scrollToItem(nowIndex) }
 
     Box(
         modifier
@@ -708,7 +757,7 @@ internal fun PortraitQueuePanel(
                 item(key = "history-gap") { Spacer(Modifier.height(14.dp)) }
             }
             item(key = "now-playing") {
-                Column(Modifier.fillMaxWidth()) {
+                Column(Modifier.fillMaxWidth().onSizeChanged { nowHeightPx = it.height }) {
                     PortraitMiniHeader(track, isLiked, onToggleLiked, onMore)
                     Spacer(Modifier.height(16.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -730,12 +779,20 @@ internal fun PortraitQueuePanel(
             }
             if (visual.value.isEmpty()) {
                 item(key = "nothing-next") {
-                    Box(Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
+                    Box(Modifier.fillMaxWidth().onSizeChanged { emptyHeightPx = it.height }.padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
                         Text("Nothing up next", color = PortraitDim, fontSize = 14.sp)
                     }
                 }
             } else {
                 upNextItems(queue, visual, reorder, onSelect)
+            }
+            // Room below a short list (none for a long one), so the song playing stays at the top.
+            item(key = "end-room") {
+                val density = androidx.compose.ui.platform.LocalDensity.current
+                val rows = visual.value.size
+                val below = if (rows == 0) emptyHeightPx else rows * with(density) { 60.dp.roundToPx() }
+                val room = (viewportHeight - nowHeightPx - below - with(density) { 24.dp.roundToPx() }).coerceAtLeast(0)
+                Spacer(Modifier.height(with(density) { room.toDp() }))
             }
         }
         QueueReorderGhost(reorder) { key ->

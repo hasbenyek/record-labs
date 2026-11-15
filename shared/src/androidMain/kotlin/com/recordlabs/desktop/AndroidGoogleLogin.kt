@@ -5,7 +5,13 @@ import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.size
@@ -41,7 +47,7 @@ private const val ANDROID_LOGIN_URL = "https://accounts.google.com/ServiceLogin?
  */
 @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
 @Composable
-internal fun AndroidGoogleLogin(onAuthenticated: () -> Unit) {
+internal fun AndroidGoogleLogin(onBack: () -> Unit, onAuthenticated: () -> Unit) {
     val scope = rememberCoroutineScope()
     val latestOnAuthenticated = rememberUpdatedState(onAuthenticated)
     // The sign-in page was glitchy: the web view was made while the page still slid in
@@ -58,7 +64,26 @@ internal fun AndroidGoogleLogin(onAuthenticated: () -> Unit) {
         kotlinx.coroutines.delay(8000)
         pageShown = true
     }
-    Box(Modifier.fillMaxSize().imePadding()) {
+    // The page in a window of its own over the app: inside the app's page it was drawn into
+    // the app's liquid glass recording, which stops a web view refreshing (the page showed
+    // cut off and typed letters never appeared), and the player bar and tabs covered it.
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onBack,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+    androidx.compose.foundation.layout.Column(
+        Modifier.fillMaxSize().background(Color(0xFF121212)).systemBarsPadding(),
+    ) {
+    androidx.compose.foundation.layout.Row(
+        Modifier.padding(start = 4.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        androidx.compose.material.IconButton(onClick = onBack) {
+            androidx.compose.material.Icon(androidx.compose.material.icons.Icons.Default.ArrowBack, "Back", tint = Color.White)
+        }
+        androidx.compose.material.Text("Google login", color = Color.White, fontSize = 22.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
+    }
+    Box(Modifier.weight(1f).fillMaxWidth().imePadding()) {
     if (mounted) AndroidView(
         modifier = Modifier.fillMaxSize(),
         update = { view -> view.visibility = if (pageShown) android.view.View.VISIBLE else android.view.View.INVISIBLE },
@@ -143,5 +168,7 @@ internal fun AndroidGoogleLogin(onAuthenticated: () -> Unit) {
         color = Color.White.copy(alpha = 0.8f),
         strokeWidth = 3.dp,
     )
+    }
+    }
     }
 }

@@ -193,7 +193,12 @@ internal fun LyricsWaitRing(rawProgress: Float, boxSize: Dp = 36.dp) {
 /** The indicator chosen in Settings. */
 @Composable
 internal fun LyricsWaitIndicator(progress: Float, durationMs: Long) {
-    if (com.recordlabs.desktop.data.AppSettings.lyricsWaitStyle.value == "ring") LyricsWaitRing(progress) else LyricsWaitNote(progress, durationMs)
+    // Landscape (a wide window): a little bigger, in step with its bigger lyrics; portrait
+    // keeps its size.
+    val window = androidx.compose.ui.platform.LocalWindowInfo.current.containerSize
+    val scale = if (window.width > window.height) 1.3f else 1f
+    if (com.recordlabs.desktop.data.AppSettings.lyricsWaitStyle.value == "ring") LyricsWaitRing(progress, 36.dp * scale)
+    else LyricsWaitNote(progress, durationMs, 50.dp * scale)
 }
 
 /** A looping preview of one indicator for its Settings choice. */

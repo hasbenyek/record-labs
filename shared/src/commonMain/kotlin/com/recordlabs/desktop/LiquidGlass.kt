@@ -219,7 +219,10 @@ internal fun rememberGlassBackdrop(onDemand: Boolean = false): GlassBackdrop? {
     LaunchedEffect(backdrop) {
         while (isActive) {
             delay(400)
-            backdrop.version++
+            // Linux in the background (MainWindowActivity.isLite): not refreshed on a timer.
+            // Each refresh drew the whole window again (several glass surfaces, each on its
+            // own timer); the glass still follows anything else that redraws the window.
+            if (!MainWindowActivity.isLite) backdrop.version++
         }
     }
     return backdrop

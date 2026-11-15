@@ -43,11 +43,13 @@ object Platform {
     @Volatile var androidPackageName: String? = null
 
     /**
-     * Android: a debug switch set with `adb shell setprop debug.recordlabs.<name> <value>`
-     * (for measuring on a phone without a special build). Empty when not set, and always
-     * on the desktop.
+     * A debug switch for measuring without a special build. Android: set with
+     * `adb shell setprop debug.recordlabs.<name> <value>`. The desktop: the environment
+     * variable RECORDLABS_<NAME> (`RECORDLABS_AMBIENT=0 record-labs`). Empty when not set.
      */
-    fun debugProp(name: String): String = if (!isAndroid) "" else runCatching {
+    fun debugProp(name: String): String = if (!isAndroid) {
+        System.getenv("RECORDLABS_" + name.uppercase()).orEmpty().trim()
+    } else runCatching {
         Class.forName("android.os.SystemProperties").getMethod("get", String::class.java)
             .invoke(null, "debug.recordlabs.$name") as String
     }.getOrDefault("")

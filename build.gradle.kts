@@ -25,7 +25,7 @@ val nativeResourceDir = if (isWindowsHost) "windows-x64" else "linux-x64"
 group = "com.recordlabs.desktop"
 // The one place for the app version (installers, update checks). Change it with
 // "gradlew setVersion -PnewVersion=1.2.3", which also updates AppInfo.BUILD_VERSION.
-val appVersion = "0.1.8"
+val appVersion = "0.1.9"
 version = appVersion
 
 kotlin {
@@ -117,6 +117,14 @@ compose.desktop {
             "-XX:MinHeapFreeRatio=10",
             "-XX:MaxHeapFreeRatio=30",
             "-XX:+UseStringDeduplication",
+        )
+        // Linux: memory the app no longer uses outside the Java heap (pictures, VLC,
+        // the graphics) goes back to the system once a minute; glibc keeps it otherwise.
+        // (A Java without the option skips it instead of failing to start.)
+        if (!isWindowsHost) jvmArgs(
+            "-XX:+IgnoreUnrecognizedVMOptions",
+            "-XX:+UnlockExperimentalVMOptions",
+            "-XX:TrimNativeHeapInterval=60000",
         )
 
         nativeDistributions {

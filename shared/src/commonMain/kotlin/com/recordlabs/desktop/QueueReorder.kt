@@ -94,6 +94,17 @@ internal fun Modifier.queueReorder(
             var released = false
             var autoScroll: Job? = null
 
+            // The moved song stays below the song playing (and the songs played before it):
+            // the bottom of the last row above the songs that can move, while it is in view.
+            // Null while it is scrolled out of view above.
+            fun upperLimit(): Float? {
+                val items = state.layoutInfo.visibleItemsInfo
+                val firstMovable = items.filter { it.key == key || isMovable(it.key) }.minOfOrNull { it.index } ?: return null
+                val fixedAbove = items.filter { it.index < firstMovable && it.key != key && !isMovable(it.key) }.maxByOrNull { it.index }
+                    ?: return if (state.firstVisibleItemIndex >= firstMovable) null else 0f
+                return (fixedAbove.offset + fixedAbove.size).toFloat()
+            }
+
             // The row under the moved row's middle takes its place.
             fun retarget() {
                 val middle = reorder.ghostTop + reorder.ghostSize.height / 2f
@@ -131,13 +142,20 @@ internal fun Modifier.queueReorder(
                                 while (isActive) {
                                     withFrameNanos { }
                                     val middle = reorder.ghostTop + reorder.ghostSize.height / 2f
+                                    // No further up once the song playing is in view.
+                                    val limit = upperLimit()
                                     val speed = when {
+                                        middle < zone && limit != null && limit >= 0f -> 0f
                                         middle < zone -> -fastest * ((zone - middle) / zone).coerceIn(0f, 1f)
                                         middle > viewportHeight - zone -> fastest * ((middle - (viewportHeight - zone)) / zone).coerceIn(0f, 1f)
                                         else -> 0f
                                     }
                                     if (speed != 0f) {
                                         val scrolled = state.scrollBy(speed)
+                                        // The song playing scrolled into view: the moved row stays below it.
+                                        upperLimit()?.let { top ->
+                                            if (reorder.ghostTop < top) reorder.ghostTop = top.coerceAtMost(viewportHeight - reorder.ghostSize.height / 2f)
+                                        }
                                         if (scrolled != 0f) retarget()
                                     }
                                 }
@@ -150,9 +168,10 @@ internal fun Modifier.queueReorder(
                         reorder.dragX += delta.x
                         continue
                     }
-                    // Kept within the list, so it can always be seen.
-                    reorder.ghostTop = (change.position.y - grab)
-                        .coerceIn(-reorder.ghostSize.height / 2f, viewportHeight - reorder.ghostSize.height / 2f)
+                    // Kept within the list, so it can always be seen, and below the song playing.
+                    val lowest = viewportHeight - reorder.ghostSize.height / 2f
+                    val highest = maxOf(-reorder.ghostSize.height / 2f, upperLimit() ?: Float.NEGATIVE_INFINITY).coerceAtMost(lowest)
+                    reorder.ghostTop = (change.position.y - grab).coerceIn(highest, lowest)
                     retarget()
                 }
             } finally {

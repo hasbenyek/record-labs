@@ -58,6 +58,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -373,12 +375,19 @@ internal fun LiquidGlassCircleButton(
     tint: Color = Color.White,
     enabled: Boolean = true,
     backdrop: GlassBackdrop? = LocalHeaderBackdrop.current,
+    /**
+     * Clear glass (what is behind shows through): always for buttons inside a page
+     * ([LocalInPageGlass]), whose recording is see-through; the tinted glass bent that
+     * emptiness into black round the button when it was pulled.
+     */
+    clear: Boolean = backdrop != null && backdrop === LocalInPageGlass.current,
 ) {
     val press = remember { GlassPressState() }
     val circle = androidx.compose.foundation.shape.CircleShape
     val surface = if (backdrop != null) {
         // No shadow round the glass (a black rim around the button).
-        Modifier.liquidGlassBackground(backdrop, press)
+        Modifier.liquidGlassBackground(backdrop, press, clear = clear)
+            .then(if (clear) Modifier.border(0.8.dp, Color.White.copy(alpha = .16f), circle) else Modifier)
     } else {
         Modifier
             .glassShadow(circle, spread = 9.dp, strength = 0.16f)
@@ -409,3 +418,189 @@ internal fun LiquidGlassCircleButton(
         androidx.compose.material.Icon(icon, contentDescription, tint = tint, modifier = Modifier.size(iconSize))
     }
 }
+
+
+/**
+ * Glass for buttons inside a page (Listen Together's, Library's filter chips), with
+ * Settings > Appearance > Liquid Glass Material: transparent liquid glass that stretches
+ * when pulled, like the navigation bar and the mini player. Their glass reads a
+ * see-through recording laid under the page (never the buttons themselves, which would
+ * read their own glass), so what is behind shows through clearly, with the glass's lit rim
+ * and no dark fill. Null without Liquid Glass Material.
+ */
+internal val LocalInPageGlass = androidx.compose.runtime.staticCompositionLocalOf<GlassBackdrop?> { null }
+
+@Composable
+internal fun InPageGlass(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    val glass = rememberGlassBackdrop(onDemand = true)
+    Box(modifier) {
+        if (glass != null) Box(Modifier.matchParentSize().glassBackdropSource(glass))
+        androidx.compose.runtime.CompositionLocalProvider(LocalInPageGlass provides glass) { content() }
+    }
+}
+
+
+/**
+ * A short message as a small bubble low in the middle of the app, gone after a moment
+ * ([onDone] with the message shown), as most Android apps show them.
+ */
+@Composable
+internal fun AppToast(message: String?, bottomPadding: androidx.compose.ui.unit.Dp, onDone: (String) -> Unit) {
+    var shown by remember { mutableStateOf(message) }
+    if (message != null) shown = message
+    LaunchedEffect(message) {
+        if (message == null) return@LaunchedEffect
+        kotlinx.coroutines.delay(if (message.length > 60) 4_200L else 2_800L)
+        onDone(message)
+    }
+    Box(Modifier.fillMaxSize().padding(bottom = bottomPadding).zIndex(95f), contentAlignment = Alignment.BottomCenter) {
+        androidx.compose.animation.AnimatedVisibility(
+            visible = message != null,
+            enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(180)) +
+                androidx.compose.animation.slideInVertically(androidx.compose.animation.core.tween(220)) { it / 2 },
+            exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(220)),
+        ) {
+            androidx.compose.material.Surface(
+                shape = RoundedCornerShape(50),
+                color = Color(0xF0303033),
+                elevation = 6.dp,
+                modifier = Modifier.padding(horizontal = 32.dp).widthIn(max = 520.dp),
+            ) {
+                androidx.compose.material.Text(
+                    shown.orEmpty(),
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    maxLines = 3,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                )
+            }
+        }
+    }
+}
+
+
+/**
+ * The card of the Library's playlist dialogs (New playlist, Delete, Playlists Migration):
+ * with Settings > Appearance > Liquid Glass Material, the app's liquid glass as the
+ * navigation bar (its buttons in clear glass, see [InPageGlass]); otherwise the solid
+ * [fallback] card as before.
+ */
+@Composable
+internal fun GlassDialogCard(
+    radius: Dp,
+    fallback: Color,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val backdrop = LocalAppBackdrop.current
+    val shape = RoundedCornerShape(radius)
+    if (backdrop == null) {
+        androidx.compose.material.Surface(shape = shape, color = fallback, modifier = modifier) { content() }
+        return
+    }
+    Box(
+        modifier
+            // The glass before the clip (see DockGlass in Main.kt), no shadow (a black rim).
+            .liquidGlassBackground(backdrop, cornerRadius = radius)
+            .clip(shape)
+            .background(Color.Black.copy(alpha = .14f))
+            .border(
+                0.8.dp,
+                Brush.verticalGradient(listOf(Color.White.copy(alpha = .30f), Color.White.copy(alpha = .06f), Color.White.copy(alpha = .14f))),
+                shape,
+            ),
+    ) {
+        CompositionLocalProvider(LocalContentColor provides Color.White, LocalInPageGlass provides backdrop) { content() }
+    }
+}
+
+/**
+ * A text button of those dialogs: clear liquid glass inside a [GlassDialogCard] with Liquid
+ * Glass Material ([primary] a little lighter), otherwise the pill as before ([primary]:
+ * [primaryFill] with dark text; else plain white text).
+ */
+@Composable
+internal fun DialogTextButton(
+    label: String,
+    primary: Boolean,
+    enabled: Boolean = true,
+    primaryFill: Color = Color.White,
+    primaryText: Color = Color.Black,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(20.dp)
+    val glass = LocalInPageGlass.current
+    if (glass != null) {
+        Box(
+            Modifier
+                .graphicsLayer {
+                    alpha = if (enabled) 1f else 0.45f
+                    // Faded without an offscreen layer: one would cut the glass off at the
+                    // button's edges while it is stretched.
+                    compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.ModulateAlpha
+                }
+                .liquidGlassInteractive(glass, clear = true)
+                .clip(shape)
+                .background(if (primary) (if (primaryFill == Color.White) Color.White.copy(alpha = .16f) else primaryFill.copy(alpha = .55f)) else Color.Transparent)
+                .border(0.8.dp, Color.White.copy(alpha = .18f), shape)
+                .clickable(enabled = enabled, onClick = onClick)
+                .padding(horizontal = 18.dp, vertical = 10.dp),
+        ) {
+            androidx.compose.material.Text(label, color = Color.White, fontWeight = FontWeight.SemiBold)
+        }
+    } else if (primary) {
+        androidx.compose.material.Text(
+            label,
+            color = if (enabled) primaryText else primaryText.copy(alpha = .4f),
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.clip(shape).background(if (enabled) primaryFill else primaryFill.copy(alpha = .4f))
+                .clickable(enabled = enabled, onClick = onClick)
+                .padding(horizontal = 18.dp, vertical = 10.dp),
+        )
+    } else {
+        androidx.compose.material.Text(
+            label, color = Color.White, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.clip(shape).clickable(enabled = enabled, onClick = onClick).padding(horizontal = 16.dp, vertical = 10.dp),
+        )
+    }
+}
+
+
+/**
+ * A dialog that opens and closes smoothly: it rises in slightly from below while growing
+ * from 94 % and fading in (a soft spring, no bounce), and closing runs the same way back,
+ * quicker, before [onDismissRequest] (a tap outside, Back, or [content]'s close).
+ */
+@Composable
+internal fun SmoothDialog(
+    onDismissRequest: () -> Unit,
+    properties: DialogProperties = DialogProperties(),
+    content: @Composable (close: () -> Unit) -> Unit,
+) {
+    var closing by remember { mutableStateOf(false) }
+    val progress = remember { androidx.compose.animation.core.Animatable(0f) }
+    val latestDismiss = androidx.compose.runtime.rememberUpdatedState(onDismissRequest)
+    LaunchedEffect(closing) {
+        if (!closing) {
+            progress.animateTo(1f, spring(dampingRatio = 1f, stiffness = 260f))
+        } else {
+            progress.animateTo(0f, androidx.compose.animation.core.tween(190, easing = androidx.compose.animation.core.FastOutLinearInEasing))
+            latestDismiss.value()
+        }
+    }
+    val close: () -> Unit = { closing = true }
+    Dialog(onDismissRequest = close, properties = properties) {
+        Box(
+            Modifier.graphicsLayer {
+                val p = progress.value
+                alpha = (p / 0.7f).coerceIn(0f, 1f)
+                val scale = 0.94f + 0.06f * p
+                scaleX = scale
+                scaleY = scale
+                translationY = (1f - p) * 24.dp.toPx()
+            },
+        ) { content(close) }
+    }
+}
+

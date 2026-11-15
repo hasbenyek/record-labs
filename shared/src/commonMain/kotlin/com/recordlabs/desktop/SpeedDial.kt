@@ -50,10 +50,9 @@ import com.recordlabs.desktop.ui.LineIcons
 
 /*
  * Speed dial (as in YouTube Music and the earlier Android app): a grid of the
- * songs the user goes back to most, at the top of Home. The songs pinned with
- * "Pin to speed dial" come first, then YouTube Music's own Speed dial shelf
- * (when the account's home has one), the songs most listened to, the recent
- * ones and the account's Quick picks, up to [SPEED_DIAL_SIZE].
+ * songs the user goes back to, at the top of Home. The songs pinned with
+ * "Pin to speed dial" come first, then a fresh mix on every Home load (see
+ * [speedDialItems]), up to [SPEED_DIAL_SIZE].
  */
 
 internal const val SPEED_DIAL_SIZE = 27
@@ -62,22 +61,60 @@ private const val SPEED_DIAL_PAGE = 9
 /** YouTube Music's own Speed dial shelf (shown inside our section, not twice). */
 internal fun HomeShelf.isSpeedDialShelf(): Boolean = title.trim().equals("Speed dial", ignoreCase = true)
 
-internal fun speedDialItems(library: WindowsLibrarySnapshot?, feed: HomeFeed?): List<HomeItem> {
+internal fun speedDialItems(library: WindowsLibrarySnapshot?, feed: HomeFeed?, seed: Long = 0L): List<HomeItem> {
     fun Track.asItem() = HomeItem(title = title, subtitle = artist, artworkUrl = artworkUrl, track = this)
-    val candidates = buildList {
-        library?.pinned?.forEach { add(it.asItem()) }
-        feed?.shelves?.filter { it.isSpeedDialShelf() }?.forEach { shelf -> addAll(shelf.items.filter { it.track != null }) }
-        library?.mostPlayed(limit = SPEED_DIAL_SIZE)?.forEach { add(it.asItem()) }
-        library?.history?.take(SPEED_DIAL_SIZE)?.forEach { add(it.asItem()) }
-        feed?.shelves?.filter { it.title.trim().equals("Quick picks", ignoreCase = true) }
-            ?.forEach { shelf -> addAll(shelf.items.filter { it.track != null }) }
+    fun Track.usable() = !id.startsWith("pending:")
+    fun Track.songKey() = "${title.trim().lowercase()}|${artist.trim().lowercase()}"
+    // Pinned songs always come first, in their order.
+    val pinned = library?.pinned.orEmpty().filter { it.usable() }.distinctBy { it.id }.distinctBy { it.songKey() }
+    val taken = pinned.map { it.id }.toHashSet()
+    val takenSongs = pinned.map { it.songKey() }.toHashSet()
+
+    /*
+     * The rest changes every time Home loads (a new [seed]): it was always the same top
+     * songs. Songs are drawn at random, weighted by where they come from (the account's
+     * own Speed dial and Quick picks, what you play most, lately and like, the rest of
+     * the account's Home), with at most two songs per artist.
+     */
+    val weights = LinkedHashMap<String, Pair<Track, Double>>()
+    fun add(track: Track?, weight: Double) {
+        if (track == null || !track.usable() || track.id in taken || track.songKey() in takenSongs) return
+        val before = weights[track.id]
+        weights[track.id] = track to maxOf(before?.second ?: 0.0, weight)
     }
-    return candidates
-        .filter { it.track != null && !it.track.id.startsWith("pending:") }
-        .distinctBy { it.track!!.id }
-        // The same song in two versions (album and single) counts once.
-        .distinctBy { "${it.track!!.title.trim().lowercase()}|${it.track.artist.trim().lowercase()}" }
-        .take(SPEED_DIAL_SIZE)
+    feed?.shelves?.filter { it.isSpeedDialShelf() }?.forEach { shelf -> shelf.items.forEach { add(it.track, 3.0) } }
+    feed?.shelves?.filter { it.title.trim().equals("Quick picks", ignoreCase = true) }?.forEach { shelf -> shelf.items.forEach { add(it.track, 2.4) } }
+    library?.mostPlayed(limit = 60)?.forEachIndexed { index, track -> add(track, 2.6 - index * 0.025) }
+    library?.history?.take(40)?.forEachIndexed { index, track -> add(track, 1.8 - index * 0.02) }
+    library?.liked?.take(150)?.forEach { add(it, 1.3) }
+    feed?.shelves?.filterNot { it.isSpeedDialShelf() || it.title.trim().equals("Quick picks", ignoreCase = true) }
+        ?.forEach { shelf -> shelf.items.forEach { add(it.track, 0.9) } }
+
+    // Weighted random order (each song's key: u^(1/weight), the largest first).
+    val random = kotlin.random.Random(seed)
+    val ordered = weights.values
+        .map { (track, weight) -> track to kotlin.math.exp(kotlin.math.ln(random.nextDouble().coerceAtLeast(1e-12)) / weight) }
+        .sortedByDescending { it.second }
+        .map { it.first }
+    val perArtist = HashMap<String, Int>()
+    val picked = ArrayList<Track>()
+    for (track in ordered) {
+        if (pinned.size + picked.size >= SPEED_DIAL_SIZE) break
+        val artist = track.artist.trim().lowercase()
+        if ((perArtist[artist] ?: 0) >= 2) continue
+        if (!takenSongs.add(track.songKey())) continue
+        perArtist[artist] = (perArtist[artist] ?: 0) + 1
+        picked += track
+    }
+    // Too few after the artist limit: the rest without it.
+    if (pinned.size + picked.size < SPEED_DIAL_SIZE) {
+        for (track in ordered) {
+            if (pinned.size + picked.size >= SPEED_DIAL_SIZE) break
+            if (track in picked || !takenSongs.add(track.songKey())) continue
+            picked += track
+        }
+    }
+    return (pinned + picked).map { it.asItem() }
 }
 
 /**

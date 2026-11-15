@@ -235,7 +235,9 @@ object WindowsAnimatedArtworkRepository {
                     println("Animated artwork: stale H.264 renditions in $masterUrl (${avcSeconds}s vs HEVC ${hevcSeconds}s), skipped")
                     // Android: the real square clip only exists in HEVC (10-bit). It is
                     // tried with a software decoder; the vertical H.264 clip is the fallback.
-                    if (AppPlatform.isAndroid) runCatching {
+                    // Linux too: its 1080 HEVC rendition, not the 2160 one (decoded on the
+                    // processor there, see extractStreamUrl).
+                    if (AppPlatform.isAndroid || lighterHevcOnLinux) runCatching {
                         val lines = masterPlaylist.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
                         val squareHevcPath = lines.indices.mapNotNull { index ->
                             val line = lines[index]
@@ -265,6 +267,9 @@ object WindowsAnimatedArtworkRepository {
                 if (seconds > 0) clipLengths[mp4] = (seconds * 1000).toLong()
             }
         }.onFailure { e ->
+            // The page closed (or the song changed) during the lookup: no answer at all.
+            // Taken as "no H.264 clip", the 2160 clip was picked and kept for the song.
+            if (e is kotlinx.coroutines.CancellationException) throw e
             println("resolveCompatibleAppleAvcMp4 failed for $masterUrl: ${e.message}")
         }.getOrNull()
 
@@ -336,6 +341,13 @@ object WindowsAnimatedArtworkRepository {
         false
     }
 
+    /** Linux: the lighter clips (see extractStreamUrl); RECORDLABS_ARTWORK4K=1 keeps the 4K clip. */
+    private val preferLighterClipOnLinux: Boolean by lazy {
+        AppPlatform.isLinux && systemEnv("RECORDLABS_ARTWORK4K") != "1"
+    }
+    /** Linux that plays HEVC: its 1080 HEVC rendition may stand in for a stale H.264 clip. */
+    private val lighterHevcOnLinux: Boolean get() = preferLighterClipOnLinux && supportsHevc
+
     private suspend fun extractStreamUrl(response: JsonObject): String? {
         val directMp4 = sequenceOf("videoUrl", "videoUrlVertical")
             .mapNotNull { response[it]?.jsonPrimitive?.contentOrNull }
@@ -356,7 +368,14 @@ object WindowsAnimatedArtworkRepository {
 
         // 1. If platform supports HEVC (Windows, Debian, Pop!_OS, or Linux with full codecs like RPM Fusion / Arch),
         // direct 4K MP4 (2160x2160) provides the maximum possible resolution with ZERO extra network latency.
-        if (supportsHevc && directMp4 != null) {
+        // Linux: VLC there decodes the 2160x2160 HEVC clip on the processor (no graphics
+        // card decoding, as on Windows): ten decoding threads, well over one processor
+        // core and hundreds of MB for pictures that are shown at 1080 at most (the
+        // pictures are made no larger than that). The 1080x1080 H.264 clip below looks
+        // the same there for a fraction of the work; the 4K clip stays the fallback.
+        // (RECORDLABS_ARTWORK4K=1 keeps the 4K clip.)
+        val preferLighterClip = preferLighterClipOnLinux
+        if (supportsHevc && directMp4 != null && !preferLighterClip) {
             return directMp4
         }
 
@@ -378,6 +397,10 @@ object WindowsAnimatedArtworkRepository {
             }
             return resolvedAvc
         }
+
+        // Linux: no usable H.264 clip (another album's video in its H.264 renditions):
+        // the square clip's 1080 HEVC rendition before the 2160 one.
+        if (lighterHevcOnLinux && squareHevc != null) return squareHevc
 
         // 3. Fallback to direct MP4 if no AVC was resolvable
         if (directMp4 != null) return directMp4
