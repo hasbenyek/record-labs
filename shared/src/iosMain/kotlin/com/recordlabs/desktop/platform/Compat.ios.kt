@@ -35,6 +35,12 @@ import kotlin.math.round
 
 actual fun currentTimeMillis(): Long = (NSDate().timeIntervalSince1970 * 1000.0).toLong()
 
+/** How far the iPhone's time zone is ahead of UTC at [atMs] (summer time included). */
+actual fun localUtcOffsetMs(atMs: Long): Long =
+    platform.Foundation.NSTimeZone.localTimeZone.secondsFromGMTForDate(
+        platform.Foundation.NSDate.dateWithTimeIntervalSince1970(atMs / 1000.0),
+    ).toLong() * 1000L
+
 actual fun nanoTime(): Long = (NSProcessInfo.processInfo.systemUptime * 1_000_000_000.0).toLong()
 
 /** One app-wide re-entrant lock: simple and safe (the locked parts are short). */

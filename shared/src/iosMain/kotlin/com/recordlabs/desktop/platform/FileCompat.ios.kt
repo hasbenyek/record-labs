@@ -54,3 +54,6 @@ actual class File private constructor(val okPath: Path, @Suppress("UNUSED_PARAME
 actual fun atomicReplace(source: File, target: File) {
     FileSystem.SYSTEM.atomicMove(source.okPath, target.okPath)
 }
+
+/** Coil reads a local picture (a local song's cover) from its okio Path on iOS. */
+actual val File.imageModel: Any get() = okPath
