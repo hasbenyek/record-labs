@@ -218,11 +218,13 @@ internal fun rememberGlassBackdrop(onDemand: Boolean = false): GlassBackdrop? {
     // moment: only the glass is redrawn, not the page.
     LaunchedEffect(backdrop) {
         while (isActive) {
-            delay(400)
+            // iPhone, lighter visuals: once a second.
+            delay(if (LightVisuals.active) 1_000 else 400)
             // Linux in the background (MainWindowActivity.isLite): not refreshed on a timer.
             // Each refresh drew the whole window again (several glass surfaces, each on its
             // own timer); the glass still follows anything else that redraws the window.
-            if (!MainWindowActivity.isLite) backdrop.version++
+            // Nor while no glass reads this page (a frame drawn for nothing).
+            if (!MainWindowActivity.isLite && backdrop.users > 0) backdrop.version++
         }
     }
     return backdrop

@@ -555,6 +555,18 @@ internal fun AppearanceSettings() {
             ) { liquidGlass = it }
         }
     }
+    // iPhone: lighter visuals (on by itself on older iPhones, see LightVisuals).
+    if (AppPlatform.isIos) {
+        var lighterSetting by AppSettings.iosLighterVisuals
+        SettingsGroup("Performance") {
+            SettingToggle(
+                "Lighter visuals",
+                "Keeps the background colours still, leaves the other lyric lines unblurred and draws the sung line less often, so the app runs smoother on older iPhones. " +
+                    if (LightVisuals.isOlderDevice) "On by itself on this iPhone." else "Off by itself on this iPhone.",
+                LightVisuals.active,
+            ) { on -> lighterSetting = if (on == LightVisuals.isOlderDevice) "auto" else if (on) "on" else "off" }
+        }
+    }
     SettingsGroup("Artwork") {
         SettingToggle("Animated artwork", "Show animated album artwork and music videos when available", animatedArtwork) {
             animatedArtwork = it

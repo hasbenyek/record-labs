@@ -60,8 +60,10 @@ internal fun AmbientArtworkBackground(artworkModel: Any?, baseColor: Color, modi
     // About 30 redraws a second while the main window is on screen.
     var frame by remember { mutableStateOf(0) }
     val windowShown = MainWindowActivity.isShown
-    LaunchedEffect(windowShown) {
-        if (!windowShown || !AmbientSwitch.enabled) return@LaunchedEffect
+    // iPhone, lighter visuals: the colours stay still (drawn again only when they change).
+    val still = LightVisuals.active
+    LaunchedEffect(windowShown, still) {
+        if (!windowShown || !AmbientSwitch.enabled || still) return@LaunchedEffect
         while (true) {
             delay(AMBIENT_FRAME_MS)
             frame++

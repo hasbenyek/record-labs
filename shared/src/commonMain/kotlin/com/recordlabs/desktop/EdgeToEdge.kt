@@ -166,3 +166,11 @@ internal fun Modifier.playerBackgroundBleed(): Modifier {
     val edge = LocalEdgeInsets.current
     return bleedEdges(edge.top, edge.bottom)
 }
+
+/**
+ * An iPhone with a Home button (iPhone 8 and earlier, the SE): no home indicator, so
+ * nothing at the bottom of the screen is kept clear. Always false elsewhere.
+ */
+@Composable
+internal fun isHomeButtonIphone(): Boolean =
+    AppPlatform.isIos && LocalEdgeInsets.current.bottom <= 0.dp

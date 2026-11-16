@@ -10102,8 +10102,10 @@ internal fun PlayerPage(
                             // Up to three lines of the lyrics (synced, glowing like the lyrics
                             // page) fill the room between the artwork and the title. Under a wide
                             // video there is more room: the next lines show too.
+                            // An iPhone with a Home button (iPhone 8, SE): no lyrics here (no room
+                            // on its shorter screen); the Lyrics button opens them.
                             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = if (wideVideo) Alignment.TopStart else Alignment.BottomStart) {
-                                PositionRead(positionMs, coarse = false) { pos ->
+                                if (!isHomeButtonIphone()) PositionRead(positionMs, coarse = false) { pos ->
                                     PortraitLyricsPreview(
                                         track = track,
                                         positionMs = pos,
@@ -13168,25 +13170,29 @@ private fun smoothPlaybackClock(
         }
         previousReportedPositionMs = reportedPositionMs
     }
-    LaunchedEffect(isPlaying, animate, key) {
+    val lighter = LightVisuals.active
+    LaunchedEffect(isPlaying, animate, key, lighter) {
         if (!isPlaying || !animate) return@LaunchedEffect
         // At most ~60 updates a second: on 120/144 Hz screens every frame recomposed the
         // sung line (twice the work for no visible difference in the word fill).
         // The desktop also asks for no more frames than that: waiting for every frame
         // (even without using it) had the whole window drawn again at the screen's own
         // rate, 144 times a second on a 144 Hz laptop, the blurred lines and all.
-        val desktop = AppPlatform.isWindows || AppPlatform.isLinux
+        // The iPhone too: on a 120 Hz iPhone the whole screen was drawn 120 times a second
+        // while the player page showed the sung line. Lighter visuals: 30 a second.
+        val desktop = AppPlatform.isWindows || AppPlatform.isLinux || AppPlatform.isIos
+        val minNanos = if (lighter) 31_000_000L else 15_000_000L
         var lastTick = 0L
         while (true) {
             withFrameNanos { frameNanos ->
-                if (frameNanos - lastTick >= 15_000_000L) {
+                if (frameNanos - lastTick >= minNanos) {
                     lastTick = frameNanos
                     frameTick++
                 }
             }
             // The next frame after 10 ms: every frame on a 60 Hz screen, about 60 to 72 a
-            // second on faster ones.
-            if (desktop) kotlinx.coroutines.delay(10)
+            // second on faster ones (lighter visuals: after 25 ms, about 30 a second).
+            if (desktop) kotlinx.coroutines.delay(if (lighter) 25 else 10)
         }
     }
     @Suppress("UNUSED_EXPRESSION")
@@ -13220,6 +13226,8 @@ private fun TimedLyricText(
     // no magnified letters, no glow and no depth blur; the lit line is simply white, as
     // lyrics without word timing. Back as before once the window is used again.
     val lite = MainWindowActivity.isLite
+    // iPhone, lighter visuals: no depth blur on the other lines (see LightVisuals).
+    val lighterVisuals = LightVisuals.active
     val wordTimed = line.words.isNotEmpty() && !lite
     val transitionEasing = androidx.compose.animation.core.CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
     // In the background (lite) the changes are short and start together: fewer frames.
@@ -13345,7 +13353,7 @@ private fun TimedLyricText(
             // floating letters, whose glow reaches past it), but left out where it shows
             // nothing: a line faded out completely was still blurred on every frame.
             .graphicsLayer {
-                val blurPx = if (LyricDepthBlur.enabled && !lite && renderedAlpha > 0.004f) depthBlur.dp.toPx() else 0f
+                val blurPx = if (LyricDepthBlur.enabled && !lite && !lighterVisuals && renderedAlpha > 0.004f) depthBlur.dp.toPx() else 0f
                 renderEffect = if (blurPx > 0f) {
                     androidx.compose.ui.graphics.BlurEffect(
                         blurPx,

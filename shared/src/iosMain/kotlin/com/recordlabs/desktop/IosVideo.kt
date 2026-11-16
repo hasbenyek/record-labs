@@ -21,7 +21,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -336,10 +335,13 @@ internal class IosVideoFrames(url: String, userAgent: String?, loop: Boolean, ma
 /** Draws the video's newest picture, filling ([ContentScale.Crop]) or fitting its box. */
 @Composable
 private fun VideoPicture(frames: IosVideoFrames, scale: ContentScale, modifier: Modifier) {
+    // On a timer, not at every frame: waiting for each frame had the whole screen drawn
+    // at the display's rate (60 or 120 times a second) as long as a video showed, though
+    // the clips have 24 to 30 pictures a second. Now only a new picture draws a frame.
     LaunchedEffect(frames) {
         while (isActive) {
-            withFrameNanos { }
-            frames.pull()
+            if (MainWindowActivity.isShown) frames.pull()
+            delay(if (MainWindowActivity.isShown) 16L else 250L)
         }
     }
     Spacer(

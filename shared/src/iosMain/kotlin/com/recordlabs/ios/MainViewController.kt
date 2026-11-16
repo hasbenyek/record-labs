@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+
 package com.recordlabs.ios
 
 import androidx.compose.foundation.background
@@ -25,7 +27,18 @@ import platform.UIKit.UIApplicationWillEnterForegroundNotification
 fun MainViewController(): platform.UIKit.UIViewController {
     // The diagnostics diary (copied from the Connect page).
     com.recordlabs.desktop.IosDiagnostics.install()
-    return ComposeUIViewController { RecordLabsIosApp() }
+    // Lighter visuals by themselves on iPhones with 4 GB of memory or less (iPhone 8 to
+    // 13, the SE): reported as about 3.7 GB on a 4 GB iPhone.
+    val memoryGb = platform.Foundation.NSProcessInfo.processInfo.physicalMemory.toDouble() / (1L shl 30)
+    com.recordlabs.desktop.LightVisuals.isOlderDevice = memoryGb < 4.5
+    com.recordlabs.desktop.data.AppDiagnostics.log("app", "memory ${(memoryGb * 10).toInt() / 10.0} GB, lighter visuals ${if (com.recordlabs.desktop.LightVisuals.isOlderDevice) "by default" else "off by default"}")
+    return ComposeUIViewController(
+        configure = {
+            // The frame is put together for the graphics card on a thread of its own, not
+            // on the thread that runs the app (less stutter while scrolling and animating).
+            parallelRendering = true
+        },
+    ) { RecordLabsIosApp() }
 }
 
 @Composable

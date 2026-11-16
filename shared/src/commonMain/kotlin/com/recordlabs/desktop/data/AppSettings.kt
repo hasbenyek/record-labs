@@ -77,6 +77,11 @@ object AppSettings {
      * and lyrics go on. On by default (much less work for the graphics card).
      */
     val pauseVisualsInBackground = bool("pauseVisualsInBackground", true)
+    /**
+     * iPhone: lighter visuals ("auto", "on", "off"; see LightVisuals). Automatic turns
+     * them on for older iPhones.
+     */
+    val iosLighterVisuals = string("iosLighterVisuals", "auto") { if (it == "on" || it == "off") it else "auto" }
     /** Icons and highlights in the neutral colour. */
     val flatTheme: Boolean get() = themeStyle.value == "flat"
     val flatMiniPlayer: Boolean get() = themeStyle.value == "flat" || themeStyle.value == "flatMini"
