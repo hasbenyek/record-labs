@@ -25,6 +25,7 @@ internal actual fun liquidGlassRenderEffect(
     validLeft: Float, validTop: Float, validRight: Float, validBottom: Float,
     cornerRadius: Float,
     frosted: Boolean,
+    clear: Boolean,
 ): RenderEffect? {
     if (!liquidGlassCompiles || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
     if (width <= 0f || height <= 0f) return null
@@ -36,9 +37,10 @@ internal actual fun liquidGlassRenderEffect(
         shader.setFloatUniform("radius", if (cornerRadius >= 0f) cornerRadius else minOf(width, height) / 2f)
         shader.setFloatUniform("bezel", (if (frosted) 12f else 18f) * density)
         shader.setFloatUniform("bend", (if (frosted) 10f else 16f) * density)
-        shader.setFloatUniform("tintMul", if (frosted) 0.42f else 0.60f)
-        shader.setFloatUniform("tintAdd", if (frosted) 0.055f else 0.035f)
-        shader.setFloatUniform("sat", if (frosted) 1.55f else 1.35f)
+        shader.setFloatUniform("tintMul", if (frosted) 0.42f else if (clear) 0.94f else 0.60f)
+        shader.setFloatUniform("tintAdd", if (frosted) 0.055f else if (clear) 0.012f else 0.035f)
+        shader.setFloatUniform("sat", if (frosted) 1.55f else if (clear) 1.12f else 1.35f)
+        shader.setFloatUniform("seeThrough", if (clear) 1f else 0f)
         shader.setFloatUniform("dpx", density)
         shader.setFloatUniform("touch", touchX + margin, touchY + margin)
         shader.setFloatUniform("press", press.coerceIn(0f, 1f))

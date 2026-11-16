@@ -69,7 +69,7 @@ expect fun AnimatedTrackArtwork(
 
 /** Google sign-in for YouTube Music (desktop: the browser; Android: a web view). */
 @Composable
-expect fun GoogleLoginView(onAuthenticated: () -> Unit)
+expect fun GoogleLoginView(onBack: () -> Unit = {}, onAuthenticated: () -> Unit)
 
 /** An icon from the app's resources ("lyrics_icon.png", "record_labs_connect.svg"...). */
 @Composable
@@ -95,6 +95,21 @@ expect fun PlatformBackHandler(onBack: () -> Boolean)
 /** Where to save a backup (.zip): a save dialog on desktop, the app's backup folder on Android. */
 expect fun pickBackupSaveFile(defaultName: String, onPicked: (com.recordlabs.desktop.platform.File) -> Unit)
 
+/**
+ * Saves an exported file (a playlist as .csv): a save dialog on desktop, the Downloads
+ * folder on Android, the app's Documents folder on iOS. [onDone] gets where it went, or
+ * null when it was cancelled or could not be written.
+ */
+expect fun saveExportFile(defaultName: String, mimeType: String, bytes: ByteArray, onDone: (String?) -> Unit)
+
+/**
+ * A picture chooser (a playlist's cover): a file dialog on desktop, the system photo
+ * picker on Android and iOS. Returns what opens it; [onPicked] gets the picture as JPEG or
+ * PNG bytes (large photos made smaller), or null when none was chosen.
+ */
+@androidx.compose.runtime.Composable
+expect fun rememberImagePicker(onPicked: (ByteArray?) -> Unit): () -> Unit
+
 /** A backup to restore: an open dialog on desktop, the newest backup in the app's backup folder on Android. */
 expect fun pickBackupOpenFile(onPicked: (com.recordlabs.desktop.platform.File) -> Unit)
 
@@ -107,7 +122,9 @@ expect fun lyricGlowShadow(color: androidx.compose.ui.graphics.Color, desktopBlu
 
 /**
  * The phone-style (portrait) layout: narrow windows, and on Android every
- * screen taller than wide, so a tablet held upright gets it too.
+ * screen taller than wide, so a tablet held upright gets it too. A desktop window
+ * taller than wide gets it as well up to 1000 dp wide (a window ~740 dp wide was
+ * shown side by side, and the lyrics page had only a narrow column).
  */
 internal fun isCompactLayout(width: Dp, height: Dp): Boolean =
-    width < 700.dp || (AppPlatform.isPhone && height > width)
+    width < 700.dp || (height > width && (AppPlatform.isPhone || width < 1000.dp))

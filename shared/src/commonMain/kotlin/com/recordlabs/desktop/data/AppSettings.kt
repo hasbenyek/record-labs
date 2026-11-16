@@ -64,10 +64,19 @@ object AppSettings {
      */
     val themeStyle = string("themeStyle", "accent")
     /**
-     * Portrait navigation (and mini player) in the iPhone's liquid glass, on Android and
-     * the desktop. Off by default: the glass redraws the page under it (heavier).
+     * The iPhone's liquid glass material on Android and the desktop: the navigation and
+     * mini player, menus, dialogs, round buttons and the search suggestions. Off by
+     * default: the glass redraws the page under it (heavier). The iPhone always has it.
      */
-    val liquidGlassNavigation = bool("liquidGlassNavigation", false)
+    val liquidGlassMaterial = bool("liquidGlassMaterial", false)
+    /** Android: the earlier app's (1.9.x) playlists and liked songs were brought over once. */
+    val legacyLibraryImported = bool("legacyLibraryImported", false)
+    /**
+     * Desktop: while another window is in use (the app open on a second screen), the
+     * music video, animated artwork and the moving background colours pause; the music
+     * and lyrics go on. On by default (much less work for the graphics card).
+     */
+    val pauseVisualsInBackground = bool("pauseVisualsInBackground", true)
     /** Icons and highlights in the neutral colour. */
     val flatTheme: Boolean get() = themeStyle.value == "flat"
     val flatMiniPlayer: Boolean get() = themeStyle.value == "flat" || themeStyle.value == "flatMini"
@@ -150,6 +159,10 @@ object AppSettings {
     val rememberSpeedPitch = bool("rememberSpeedAndPitch", false)
     /** "high" (best audio, the earlier behaviour) or "low" (saves data). */
     val audioQuality = string("audioQuality", "high")
+    /** Songs mastered louder than YouTube Music's reference level are turned down (EffectsPlaybackEngine). */
+    val normalizeVolume = bool("normalizeVolume", false)
+    /** Seconds a song fades out at its end and the next fades in (0: off). */
+    val crossfadeSeconds = int("crossfadeSeconds", 0, 0..12)
     val savedVolume = float("playerVolume", 1f, 0f..1f)
     val savedTempo = float("playerTempo", 1f, 0.5f..2f)
     val savedPitch = int("playerPitch", 0, -12..12)
@@ -271,6 +284,6 @@ object AppInfo {
 object DiscordDefaults {
     const val DETAILS = "{song.name}"
     const val STATE = "{artist.name}"
-    const val BUTTON_LABEL = "Listen on YouTube Music"
+    const val BUTTON_LABEL = "Listen to my music"
     const val BUTTON_URL = "https://music.youtube.com/watch?v={song.id}"
 }

@@ -40,6 +40,8 @@ actual class File private constructor(val javaFile: java.io.File, @Suppress("UNU
     }
 }
 
+actual val File.imageModel: Any get() = javaFile
+
 /** The common File for a java.io.File (desktop and Android code). */
 fun java.io.File.common(): File = File.wrap(this)
 

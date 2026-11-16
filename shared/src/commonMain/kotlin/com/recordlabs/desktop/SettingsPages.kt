@@ -546,19 +546,27 @@ internal fun AppearanceSettings() {
     }
     // The iPhone always has it; Android 13+ and the desktop can turn it on.
     if (!AppPlatform.isIos && liquidGlassSupported) {
-        var liquidNav by AppSettings.liquidGlassNavigation
-        SettingsGroup("Navigation") {
+        var liquidGlass by AppSettings.liquidGlassMaterial
+        SettingsGroup("Material") {
             SettingToggle(
-                "Liquid glass navigation",
-                "The iPhone-style glass navigation bar and mini player in portrait. Uses more of the graphics card; turn it off on slower devices.",
-                liquidNav,
-            ) { liquidNav = it }
+                "Liquid Glass Material",
+                "The iPhone's liquid glass for the navigation and mini player, menus, dialogs, round buttons and search suggestions. Uses more of the graphics card; turn it off on slower devices.",
+                liquidGlass,
+            ) { liquidGlass = it }
         }
     }
     SettingsGroup("Artwork") {
         SettingToggle("Animated artwork", "Show animated album artwork and music videos when available", animatedArtwork) {
             animatedArtwork = it
             if (it) WindowsAnimatedArtworkRepository.clearAllMisses()
+        }
+        if (AppPlatform.isWindows || AppPlatform.isLinux) {
+            var pauseInBackground by AppSettings.pauseVisualsInBackground
+            SettingToggle(
+                "Pause visuals in the background",
+                "While you use another window (Record Labs on a second screen, say), the music video, animated artwork and the moving background colours pause to save the graphics card. The music and lyrics keep going; everything moves again when you click back into Record Labs.",
+                pauseInBackground,
+            ) { pauseInBackground = it }
         }
     }
     SettingsGroup("Style") {
@@ -569,7 +577,8 @@ internal fun AppearanceSettings() {
             ThemeStyleOption("flat", "Flat", "Neutral white icons, no colour behind the mini player and queue", Modifier.weight(1f))
         }
     }
-    SettingsGroup("Mini player") {
+    // Portrait always has the rounded dock, so the shape is for landscape only.
+    SettingsGroup("Mini player (Landscape mode)") {
         SettingNote("The shape of the mini player at the bottom of every page.")
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             MiniPlayerShapeOption("pill", "Rounded ends", "A pill with round ends", Modifier.weight(1f))
@@ -851,14 +860,14 @@ private fun ContentSettings() {
         WindowsLyricsProviderRegistry.allProviders.forEachIndexed { index, provider ->
             val enabled = provider !in disabledProviders.split(',').map(String::trim)
             SettingToggle(
-                "${index + 1}. $provider",
+                "${index + 1}. ${if (provider == "YouTube Music") "Music service" else provider}",
                 when (provider) {
                     "Paxsenix" -> "Apple Music lyrics with word-by-word timing"
                     "BetterLyrics" -> "Word-by-word timed lyrics"
                     "Musixmatch" -> "Word-by-word or line-timed lyrics"
                     "KuGou" -> "Line-timed lyrics"
                     "LRCLIB" -> "Line-timed and plain lyrics"
-                    else -> "Lyrics from YouTube Music itself"
+                    else -> "Lyrics from the music service itself"
                 },
                 enabled,
             ) { AppSettings.setLyricsProviderEnabled(provider, it) }
@@ -892,6 +901,8 @@ private fun PlayerSettings() {
     var rememberSpeed by AppSettings.rememberSpeedPitch
     var rememberVolume by AppSettings.rememberVolume
     var historySeconds by AppSettings.historyMinSeconds
+    var normalize by AppSettings.normalizeVolume
+    var crossfade by AppSettings.crossfadeSeconds
     SettingsGroup("Audio") {
         SettingChoice(
             "Audio quality",
@@ -899,8 +910,19 @@ private fun PlayerSettings() {
             listOf("high" to "High", "low" to "Low (saves data)"),
             quality,
         ) { quality = it }
-        SettingToggle("Normalize volume", "Coming soon on Windows", false, enabled = false) {}
-        SettingToggle("Crossfade", "Coming soon on Windows", false, enabled = false) {}
+        SettingToggle("Normalize volume", "Play every song at an even loudness (louder masters are turned down)", normalize) { normalize = it }
+        SettingToggle("Crossfade", "Fade songs out and in between tracks", crossfade > 0) { crossfade = if (it) 6 else 0 }
+        if (crossfade > 0) {
+            SettingSlider(
+                "Crossfade length",
+                "$crossfade s",
+                crossfade.toFloat(),
+                1f..12f,
+                steps = 10,
+                subtitle = "How long a song fades out at its end and the next fades in",
+                onReset = { crossfade = 6 },
+            ) { crossfade = it.roundToInt().coerceIn(1, 12) }
+        }
     }
     SettingsGroup("Queue") {
         SettingToggle("Autoplay", "Play the next song when one ends", autoplay) { autoplay = it }
@@ -936,7 +958,7 @@ private fun StreamSourceSettings() {
     SettingsGroup("YouTube clients") {
         SettingNote("Every song asks the sources that are on at the same time and plays the first one that answers.")
         source("VISIONOS", "visionOS", "Fast and reliable for most songs")
-        source("WEB_REMIX", "YouTube Music web", "The same source as music.youtube.com")
+        source("WEB_REMIX", "Web", "The same source as the web player")
         source("TVHTML5_SIMPLY_EMBEDDED_PLAYER", "TV (embedded)", "Helps with some age-restricted songs")
         source("ANDROID_VR", "Android VR", "A backup for songs other clients refuse")
         source("IOS", "iOS", "Another backup client")
@@ -965,7 +987,7 @@ private fun PrivacySettings() {
         SettingToggle("Pause search history", "New searches are not added to Recent searches", pauseSearch) { pauseSearch = it }
         SettingConfirmAction(
             "Clear search history",
-            "Removes every recent search on this PC",
+            "Removes every recent search on this device",
             confirmTitle = "Clear search history?",
             confirmText = "All recent searches are removed. This can't be undone.",
             confirmLabel = "Clear",
@@ -1018,7 +1040,7 @@ private fun StorageSettings() {
             "Remove all downloads",
             "The songs stay in your library and play online",
             confirmTitle = "Remove all downloads?",
-            confirmText = "Every downloaded song is deleted from this PC (the song playing now is kept). They can be downloaded again.",
+            confirmText = "Every downloaded song is deleted from this device (the song playing now is kept). They can be downloaded again.",
             confirmLabel = "Remove",
             enabled = (sizes?.downloadsCount ?: 0) > 0,
         ) { AppDataEvents.request(AppDataRequest.DeleteDownloads) }
@@ -1258,7 +1280,7 @@ internal fun DiscordIntegrationPage() {
             val (statusTitle, statusText) = when (val state = connection) {
                 DiscordConnectionState.Off -> "Off" to "Turn on Rich Presence below to connect to Discord"
                 DiscordConnectionState.Connecting -> "Connecting…" to (if (viaLogin) "Connecting to Discord with your account" else "Looking for the Discord desktop app")
-                DiscordConnectionState.DiscordNotRunning -> "Discord is not running" to "Open the Discord desktop app on this PC; Record Labs connects by itself"
+                DiscordConnectionState.DiscordNotRunning -> "Discord is not running" to "Open the Discord desktop app on this computer; Record Labs connects by itself"
                 DiscordConnectionState.SignedOut -> "Not logged in" to "Log in with Discord below to show your music on your profile"
                 is DiscordConnectionState.Connected -> "Connected" to (state.userName?.let { "Signed in to Discord as $it" } ?: "Connected to the Discord desktop app")
                 is DiscordConnectionState.Failed -> "Connection problem" to state.message
@@ -1275,7 +1297,7 @@ internal fun DiscordIntegrationPage() {
             SettingToggle(
                 "Enable Rich Presence",
                 if (viaLogin) "Shows the song on your Discord profile through your Discord account"
-                else "Uses the Discord desktop app on this PC · no Discord login needed in Record Labs",
+                else "Uses the Discord desktop app on this computer · no Discord login needed in Record Labs",
                 enabled,
             ) {
                 enabled = it; changed()
@@ -1320,7 +1342,7 @@ internal fun DiscordIntegrationPage() {
             }
         }
         if (enabled) SettingsGroup("Button") {
-            SettingToggle("Show a button", "A \"Listen on YouTube Music\" link other people can open from your profile", buttonEnabled) { buttonEnabled = it; changed() }
+            SettingToggle("Show a button", "A \"Listen to my music\" link other people can open from your profile", buttonEnabled) { buttonEnabled = it; changed() }
             if (buttonEnabled && advanced) {
                 DiscordTemplateRow("Button label", buttonLabel, DiscordDefaults.BUTTON_LABEL, maxLength = 32) { buttonLabel = it; changed() }
                 DiscordTemplateRow("Button link", buttonUrl, DiscordDefaults.BUTTON_URL, maxLength = 512) { buttonUrl = it; changed() }

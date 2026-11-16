@@ -210,6 +210,18 @@ actual object WindowsRecordLabsConnect {
 
     /** When each device was last heard on this network (not through the relay). */
     private val lanHeardAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /**
+     * When each device last said, in its own messages ("hears"), which devices it hears
+     * on this network, and when that list last had this device in it. Hearing a device
+     * here does not mean it hears this one: a Wi-Fi router dropping the PC's broadcasts
+     * to phones, or WSA behind its own network, let the phone's messages reach the PC
+     * but not the PC's reach the phone. The PC then sent its states only over the
+     * network (the phone heard of it only through the relay's handoffs): the phone knew
+     * neither its name nor its position (the mirror drifted), took it for gone after a
+     * while, and a switch waited for answers that never came.
+     */
+    private val hearsReportAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val hearsUsAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
     @Volatile private var lastRelayQueueAt = 0L
     @Volatile private var lastRelayQueueSignature = 0
     /** The handoff request to a device on another network, repeated until it takes over (see [announce]). */
@@ -431,6 +443,9 @@ actual object WindowsRecordLabsConnect {
         running.set(false)
         ConnectRelay.stop()
         lanHeardAt.clear()
+        ownAddressCache.clear()
+        hearsReportAt.clear()
+        hearsUsAt.clear()
         heartbeat?.cancel(true)
         heartbeat = null
         subnetScan?.cancel(true)
@@ -667,6 +682,8 @@ actual object WindowsRecordLabsConnect {
             put("artist", track.artist)
             put("album", track.album)
             put("artwork", track.artworkUrl.orEmpty())
+            track.musicVideoType?.takeIf(String::isNotBlank)?.let { put("videoType", it) }
+            if (track.isOfficial) put("official", true)
             put("durationMs", track.durationMs)
         }.toString())
         return true
@@ -684,6 +701,8 @@ actual object WindowsRecordLabsConnect {
             put("artist", track.artist)
             put("album", track.album)
             put("artwork", track.artworkUrl.orEmpty())
+            track.musicVideoType?.takeIf(String::isNotBlank)?.let { put("videoType", it) }
+            if (track.isOfficial) put("official", true)
             put("durationMs", track.durationMs)
         }.toString())
         return true
@@ -772,7 +791,10 @@ actual object WindowsRecordLabsConnect {
             val request = pendingTransferRequest
             val now = System.currentTimeMillis()
             val overInternet = synchronized(seen) { seen[target]?.overInternet == true }
-            if (request != null && overInternet && now - pendingTransferSince < TRANSFER_TIMEOUT_MS &&
+            // Repeated too when the target does not hear this device on this network (it
+            // says so, see hearsReportAt): a request lost there was never sent again, and
+            // the switch from the PC to the phone failed now and then.
+            if (request != null && (overInternet || !hearsThisDevice(target, now)) && now - pendingTransferSince < TRANSFER_TIMEOUT_MS &&
                 now - pendingTransferSentAt >= RELAY_TRANSFER_RETRY_MS
             ) {
                 pendingTransferSentAt = now
@@ -805,6 +827,8 @@ actual object WindowsRecordLabsConnect {
                 put("artist", state.track?.artist.orEmpty())
                 put("album", state.track?.album.orEmpty())
                 put("artwork", state.track?.artworkUrl.orEmpty())
+                state.track?.musicVideoType?.takeIf(String::isNotBlank)?.let { put("videoType", it) }
+                if (state.track?.isOfficial == true) put("official", true)
                 put("positionMs", state.positionMs)
                 put("durationMs", state.durationMs)
                 put("playing", state.isPlaying)
@@ -817,6 +841,8 @@ actual object WindowsRecordLabsConnect {
                             put("artist", track.artist)
                             put("album", track.album)
                             put("artwork", track.artworkUrl.orEmpty())
+                            track.musicVideoType?.takeIf(String::isNotBlank)?.let { put("videoType", it) }
+                            if (track.isOfficial) put("official", true)
                             put("durationMs", if (track.id == state.track?.id) state.durationMs else track.durationMs)
                         }
                     }))
@@ -894,6 +920,9 @@ actual object WindowsRecordLabsConnect {
         put("accounts", JsonArray(accountFingerprints.sorted().map(::JsonPrimitive)))
         put("device", localId)
         put("sentAt", System.currentTimeMillis())
+        // The devices heard on this network lately (see hearsReportAt).
+        val now = System.currentTimeMillis()
+        put("hears", JsonArray(lanHeardAt.entries.filter { now - it.value <= LAN_FRESH_MS }.map { JsonPrimitive(it.key) }))
     }
 
     /**
@@ -952,6 +981,8 @@ actual object WindowsRecordLabsConnect {
      */
     private fun ensureTcpLink(peerId: String, address: InetAddress) {
         if (!running.get() || tcpLinks.any { it.peerId == peerId }) return
+        // Never this device's own address (see TcpLink: it would only reach itself).
+        if (isOwnAddress(address)) return
         val now = System.currentTimeMillis()
         if (now - (tcpLastAttempt[peerId] ?: 0L) < TCP_RETRY_MS) return
         if (!tcpConnecting.add(peerId)) return
@@ -969,6 +1000,16 @@ actual object WindowsRecordLabsConnect {
             } finally {
                 tcpConnecting.remove(peerId)
             }
+        }
+    }
+
+    private val ownAddressCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    private fun isOwnAddress(address: InetAddress): Boolean {
+        if (address.isLoopbackAddress || address.isAnyLocalAddress) return true
+        val key = address.hostAddress ?: return false
+        return ownAddressCache.getOrPut(key) {
+            runCatching { java.net.NetworkInterface.getByInetAddress(address) != null }.getOrDefault(false)
         }
     }
 
@@ -1099,12 +1140,24 @@ actual object WindowsRecordLabsConnect {
                     BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8)).use { reader ->
                         while (running.get() && !socket.isClosed) {
                             val line = reader.readLine() ?: break
-                            lastRxAt = System.currentTimeMillis()
                             if (line.isNotBlank()) {
                                 val candidateId = runCatching {
                                     json.parseToJsonElement(line).jsonObject["device"]
                                         ?.jsonPrimitive?.contentOrNull
                                 }.getOrNull()
+                                // A link to this device itself (WSA and some networks show the
+                                // phone's messages coming from this PC's own address): this PC
+                                // dialled itself, its own messages came back, the link looked
+                                // alive, and requests meant for the phone (a handoff) were sent
+                                // only there, to this PC. Closed as soon as that shows.
+                                if (candidateId == localId) {
+                                    debugLog("closing a Connect link that reached this device itself (${remoteHost.orEmpty()})")
+                                    return@execute
+                                }
+                                // Alive only when the device it is for answers on it.
+                                if (peerId == null || candidateId.isNullOrBlank() || candidateId == peerId) {
+                                    lastRxAt = System.currentTimeMillis()
+                                }
                                 handleExecutor.execute {
                                     handle(line, socket.inetAddress, TCP_PORT)
                                     if (peerId == null && !candidateId.isNullOrBlank() && synchronized(seen) { candidateId in seen }) {
@@ -1288,6 +1341,10 @@ actual object WindowsRecordLabsConnect {
         // Test mode: only the relay counts (see relayOnly).
         if (relayOnly && sourcePort != RELAY_PORT) return
         if (sourcePort != RELAY_PORT) lanHeardAt[sender] = now
+        (value["hears"] as? JsonArray)?.let { hears ->
+            hearsReportAt[sender] = now
+            if (hears.any { (it as? JsonPrimitive)?.contentOrNull == localId }) hearsUsAt[sender] = now
+        }
         val overInternet = sourcePort == RELAY_PORT && now - (lanHeardAt[sender] ?: 0L) > LAN_FRESH_MS
         val isNewPeer = synchronized(seen) {
             val newPeer = sender !in seen
@@ -1445,6 +1502,7 @@ actual object WindowsRecordLabsConnect {
                                 artist = value["artist"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                                 album = value["album"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                                 artworkUrl = value["artwork"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank),
+                                musicVideoType = value["videoType"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank),
                                 durationMs = value["durationMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L,
                                 isOfficial = true,
                             )
@@ -1469,6 +1527,8 @@ actual object WindowsRecordLabsConnect {
                 artist = value["artist"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 album = value["album"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 artworkUrl = value["artwork"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank),
+                musicVideoType = value["videoType"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank),
+                isOfficial = value["official"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
                 durationMs = value["durationMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L,
             )
         }
@@ -1482,6 +1542,8 @@ actual object WindowsRecordLabsConnect {
                     artist = item["artist"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                     album = item["album"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                     artworkUrl = item["artwork"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank),
+                    musicVideoType = item["videoType"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank),
+                    isOfficial = item["official"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
                     durationMs = item["durationMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L,
                 )
             }
@@ -1506,6 +1568,8 @@ actual object WindowsRecordLabsConnect {
         put("artist", track.artist)
         put("album", track.album)
         put("artwork", track.artworkUrl.orEmpty())
+        track.musicVideoType?.takeIf(String::isNotBlank)?.let { put("videoType", it) }
+        if (track.isOfficial) put("official", true)
         put("positionMs", state.positionMs)
         put("durationMs", state.durationMs)
         put("playing", state.isPlaying)
@@ -1518,6 +1582,8 @@ actual object WindowsRecordLabsConnect {
                     put("artist", item.artist)
                     put("album", item.album)
                     put("artwork", item.artworkUrl.orEmpty())
+                    item.musicVideoType?.takeIf(String::isNotBlank)?.let { put("videoType", it) }
+                    if (item.isOfficial) put("official", true)
                     put("durationMs", if (item.id == track.id) state.durationMs else item.durationMs)
                 }
             }))
@@ -1625,6 +1691,16 @@ actual object WindowsRecordLabsConnect {
      * there is not heard on this network (another Wi-Fi, mobile data). Devices that
      * also get it here drop the second copy ([firstCopy]).
      */
+    /**
+     * Whether [peer] hears this device on this network: it says so in its messages
+     * ("hears"). A device that never says (an older version) is taken to hear it.
+     */
+    private fun hearsThisDevice(peer: String, now: Long): Boolean {
+        val reported = hearsReportAt[peer] ?: return true
+        if (now - reported > LAN_FRESH_MS * 3) return true
+        return now - (hearsUsAt[peer] ?: 0L) <= LAN_FRESH_MS * 2
+    }
+
     private fun relayIfNeeded(payload: String, important: Boolean, fallback: String) {
         val now = System.currentTimeMillis()
         val short = fallback.takeIf { it != payload }
@@ -1634,7 +1710,7 @@ actual object WindowsRecordLabsConnect {
         // phone asking the PC to hand the sound back was never answered, and the switch
         // waited ~8 s for the give-up. A copy arriving both ways is applied once.
         if (ConnectRelay.connected && (important && ConnectRelay.peers.isNotEmpty() ||
-                ConnectRelay.peers.any { now - (lanHeardAt[it] ?: 0L) > LAN_FRESH_MS })
+                ConnectRelay.peers.any { now - (lanHeardAt[it] ?: 0L) > LAN_FRESH_MS || !hearsThisDevice(it, now) })
         ) {
             ConnectRelay.send(payload, important = important, fallback = short)
             return

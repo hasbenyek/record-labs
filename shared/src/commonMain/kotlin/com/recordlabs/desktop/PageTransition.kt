@@ -51,8 +51,9 @@ import kotlin.math.abs
  *    spring; Back (or the swipe, which shrinks it under the finger) puts it back into it;
  *  - a tab of the dock: a quick cross fade.
  *
- * The dock, the player and the header of each page stay as they are; desktop, Android
- * and landscape change pages as before.
+ * The dock, the player and the header of each page stay as they are. Portrait on every
+ * platform; Android and the desktop slide an album out to the right on Back (no shrink
+ * into the cover). Landscape pages come in with [pageEnterTransition].
  */
 internal object PageStack {
     enum class Kind { None, Fade, Push, Pop, ZoomOpen, ZoomClose }
@@ -136,8 +137,11 @@ internal object PageStack {
     /** A tab's own page: the edge swipe does nothing there (iPhone). */
     fun blocksEdgeSwipe(): Boolean = enabled && rootPage && !playerShown
 
-    /** Whether [key] opened from a cover (it shrinks back into it rather than sliding). */
-    fun zoomed(key: Any?): Boolean = key != null && zoomRects.containsKey(key)
+    /**
+     * Whether [key] opened from a cover and shrinks back into it rather than sliding
+     * (the iPhone; Android and the desktop slide an album out to the right).
+     */
+    fun zoomed(key: Any?): Boolean = AppPlatform.isIos && key != null && zoomRects.containsKey(key)
 
     /** The page shown is [current]; Back goes to [back] (called while composing the stack). */
     fun update(current: Any, back: Any?) {
@@ -162,7 +166,7 @@ internal object PageStack {
             playerShown -> Kind.None
             // From one tab's page to another's (the dock): a cross fade.
             isRoot(previous) && isRoot(current) -> Kind.Fade
-            isBack -> if (zoomRects.containsKey(previous)) Kind.ZoomClose else Kind.Pop
+            isBack -> if (zoomed(previous)) Kind.ZoomClose else Kind.Pop
             isTab -> Kind.Fade
             cover != null -> Kind.ZoomOpen
             else -> Kind.Push
@@ -265,6 +269,68 @@ internal object PageStack {
     }
 
     fun zoomStart(): FloatArray = zoomFrom
+
+    /**
+     * Landscape (no stack): what the page change just made is (Back, a tab, a cover, else
+     * a page opened), read once.
+     */
+    fun takeLandscapeKind(): Kind {
+        val now = currentTimeMillis()
+        val kind = when {
+            now - backAt < 1_500L -> Kind.Pop
+            now - tabAt < 1_500L -> Kind.Fade
+            pressedRect != null && now - pressedAt < 1_500L -> Kind.ZoomOpen
+            else -> Kind.Push
+        }
+        backAt = 0L; tabAt = 0L; pressedRect = null
+        return kind
+    }
+}
+
+/** The landscape page shown last (pages of different kinds are drawn by different code). */
+private object LandscapePages {
+    var lastKey: Any? = null
+}
+
+/**
+ * Landscape, every platform: a page comes in as on the iPhone (the navigation, header
+ * and mini player stay): an opened page slides in from the right, Back brings the page
+ * from the left (sliding to the right), a cover's page grows in a little, a tab fades.
+ */
+@Composable
+internal fun Modifier.pageEnterTransition(key: Any): Modifier {
+    val start = androidx.compose.runtime.remember(key) {
+        val previous = LandscapePages.lastKey
+        LandscapePages.lastKey = key
+        if (previous == null || previous == key || PageStack.playerShown) PageStack.Kind.None else PageStack.takeLandscapeKind()
+    }
+    val progress = androidx.compose.runtime.remember(key) { androidx.compose.runtime.mutableFloatStateOf(if (start == PageStack.Kind.None) 1f else 0f) }
+    androidx.compose.runtime.LaunchedEffect(key) {
+        if (start == PageStack.Kind.None) return@LaunchedEffect
+        animate(
+            0f, 1f,
+            animationSpec = when (start) {
+                PageStack.Kind.ZoomOpen -> spring(dampingRatio = 0.86f, stiffness = 300f)
+                PageStack.Kind.Fade -> tween(240, easing = androidx.compose.animation.core.LinearEasing)
+                else -> tween(440, easing = IosEase)
+            },
+        ) { value, _ -> progress.floatValue = value }
+    }
+    return this.graphicsLayer {
+        val p = progress.floatValue
+        if (p >= 1f) return@graphicsLayer
+        val w = size.width
+        when (start) {
+            PageStack.Kind.Push -> { translationX = w * 0.35f * (1f - p); alpha = (p * 1.6f).coerceIn(0f, 1f) }
+            PageStack.Kind.Pop -> { translationX = -w * 0.35f * (1f - p); alpha = (p * 1.6f).coerceIn(0f, 1f) }
+            PageStack.Kind.ZoomOpen -> {
+                val s = 0.9f + 0.1f * p
+                scaleX = s; scaleY = s
+                alpha = (p * 1.8f).coerceIn(0f, 1f)
+            }
+            else -> alpha = p
+        }
+    }
 }
 
 private val IosEase = CubicBezierEasing(0.2f, 0.9f, 0.22f, 1f)
@@ -274,7 +340,6 @@ private fun lerp(a: Float, b: Float, t: Float) = a + (b - a) * t
 /** A cover that opens a page (album, playlist, artist): the page grows out of it (iPhone). */
 @Composable
 internal fun Modifier.pageZoomSource(): Modifier {
-    if (!AppPlatform.isIos) return this
     val bounds = androidx.compose.runtime.remember { arrayOf(Rect.Zero) }
     return this
         .onGloballyPositioned { bounds[0] = it.boundsInWindow() }

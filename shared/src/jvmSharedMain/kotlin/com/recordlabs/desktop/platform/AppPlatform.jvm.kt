@@ -9,6 +9,7 @@ actual object AppPlatform {
     actual val isIos: Boolean get() = false
     actual val dataRoot: File get() = Platform.dataRoot.common()
     actual val cacheRoot: File get() = Platform.cacheRoot.common()
+    actual val diagnosticsRoot: File get() = (Platform.androidDiagnosticsRoot ?: Platform.dataRoot).common()
     actual val deviceName: String get() = Platform.deviceName
     actual fun openUrl(url: String) = Platform.openUrl(url)
     actual fun debugProp(name: String): String = Platform.debugProp(name)

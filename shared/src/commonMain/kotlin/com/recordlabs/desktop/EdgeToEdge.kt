@@ -47,6 +47,13 @@ internal val LocalEdgeInsets = staticCompositionLocalOf { EdgeInsets() }
 /** The status bar and home indicator the app draws under (iPhone; zero elsewhere). */
 @Composable
 internal fun rememberEdgeInsets(): EdgeInsets {
+    // Android: only the bottom. The app runs on under the system navigation (the gesture
+    // bar's strip was left black); the status bar stays outside the app as before.
+    if (AppPlatform.isAndroid) {
+        val density = LocalDensity.current
+        val bottom = WindowInsets.navigationBars.getBottom(density)
+        return with(density) { EdgeInsets(0.dp, bottom.toDp()) }
+    }
     if (!AppPlatform.isIos) return EdgeInsets()
     val density = LocalDensity.current
     val top = WindowInsets.statusBars.getTop(density)
@@ -62,9 +69,15 @@ internal fun rememberEdgeInsets(): EdgeInsets {
  * being typed in would be under it.
  */
 @Composable
-internal fun Modifier.appSafeArea(): Modifier =
-    if (!AppPlatform.isIos) safeDrawingPadding()
-    else this.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+internal fun Modifier.appSafeArea(): Modifier = when {
+    // Android: the top and sides as before; the bottom is left to [LocalEdgeInsets]
+    // (the app draws under the navigation bar). The keyboard comes up over the app (the
+    // dock and mini player stay where they are); the search suggestions end above it.
+    AppPlatform.isAndroid -> this
+        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))
+    !AppPlatform.isIos -> safeDrawingPadding()
+    else -> this.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+}
 
 /**
  * A page and the status bar. Portrait pages that scroll to the top (home, search,
@@ -78,7 +91,8 @@ internal fun Modifier.appSafeArea(): Modifier =
 internal fun Modifier.pageEdgePadding(compact: Boolean, underStatusBar: Boolean = false): Modifier {
     val edge = LocalEdgeInsets.current
     if (edge.top == 0.dp && edge.bottom == 0.dp) return this
-    return padding(top = if (compact && underStatusBar) 0.dp else edge.top, bottom = if (compact) 0.dp else edge.bottom)
+    // Android landscape too runs on under the navigation bar (its mini player stays clear).
+    return padding(top = if (compact && underStatusBar) 0.dp else edge.top, bottom = if (compact || AppPlatform.isAndroid) 0.dp else edge.bottom)
 }
 
 /** Room for the status bar above a portrait page's header or first row (iPhone; zero elsewhere). */
@@ -92,6 +106,8 @@ internal fun statusBarRoom(compact: Boolean): Dp = if (compact) LocalEdgeInsets.
 @Composable
 internal fun dockBottomRoom(): Dp {
     val bottom = LocalEdgeInsets.current.bottom
+    // Android: clear of the whole navigation bar (its three buttons take their full height).
+    if (AppPlatform.isAndroid) return bottom
     return if (bottom <= 0.dp) 0.dp else (bottom - 16.dp).coerceAtLeast(0.dp)
 }
 

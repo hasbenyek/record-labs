@@ -30,6 +30,30 @@ actual object WindowsRomanizer {
             .orEmpty()
     }.takeIf(String::isNotBlank)
 
+    private val wordCache = ConcurrentHashMap<String, List<RomanWord>>()
+
+    actual fun romanizeWords(text: String): List<RomanWord>? = wordCache.getOrPut(text) {
+        if (!text.hasNonLatinLetter()) return@getOrPut emptyList()
+        runCatching {
+            if (text.hasScript(UScript.HIRAGANA, UScript.KATAKANA)) japaneseWords(text)
+            else romanWordsOf(text) { synchronized(genericTransliterator) { genericTransliterator.transliterate(it) } }
+        }.getOrNull().orEmpty()
+    }.takeIf { it.isNotEmpty() }
+
+    /** Kuromoji's words, each with its reading (kanji read as Japanese). */
+    private fun japaneseWords(text: String): List<RomanWord> = japaneseTokenizer.tokenize(text).mapNotNull { token ->
+        val surface = token.surface ?: return@mapNotNull null
+        val start = token.position
+        val end = start + surface.length
+        if (start < 0 || end > text.length || !surface.hasNonLatinLetter()) return@mapNotNull null
+        val reading = token.reading.takeUnless { it.isNullOrBlank() || it == "*" } ?: surface
+        val latin = synchronized(kanaTransliterator) { kanaTransliterator.transliterate(reading) }.trim().lowercase()
+            // A small っ ending a word ("怒っ|て") came out as "oko~tsu": it doubles the next
+            // word's first letter, so here it is a "t" (okot te).
+            .replace("~tsu", "t").replace("~", "")
+        if (latin.isBlank() || latin == surface) null else RomanWord(start, end, latin)
+    }
+
     private fun romanizeJapanese(text: String): String = japaneseTokenizer.tokenize(text)
         .joinToString(" ") { token ->
             val reading = token.reading.takeUnless { it.isNullOrBlank() || it == "*" }

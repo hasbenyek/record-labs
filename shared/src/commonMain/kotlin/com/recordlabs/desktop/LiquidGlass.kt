@@ -3,6 +3,7 @@ package com.recordlabs.desktop
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.runtime.rememberCoroutineScope
@@ -24,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -37,6 +39,7 @@ import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -99,6 +102,8 @@ internal expect fun liquidGlassRenderEffect(
     cornerRadius: Float = -1f,
     /** A panel: frosted (much more blur) and darker, so its text reads over any page. */
     frosted: Boolean = false,
+    /** Clear glass: barely tinted (the player pages' corner buttons, over dark pages). */
+    clear: Boolean = false,
 ): RenderEffect?
 
 /**
@@ -107,10 +112,18 @@ internal expect fun liquidGlassRenderEffect(
  * follows the finger; let go, it springs back.
  */
 internal class GlassPressState {
-    /** The finger, in the button (px). */
+    /** The finger (or the mouse pointer), in the button (px). */
     var touch by mutableStateOf(Offset.Zero)
     val press = Animatable(0f)
     val pull = Animatable(Offset.Zero, Offset.VectorConverter)
+    /** The mouse pointer is over it: a softer light follows the pointer. */
+    val hover = Animatable(0f)
+    /**
+     * Where it was pressed (px): it swells from there, so what is under the pointer
+     * stays under it and the click lands on the button pressed (a swell from the
+     * middle moved a wide bar's end buttons out from under the mouse).
+     */
+    var anchor by mutableStateOf(Offset.Unspecified)
 }
 
 /**
@@ -121,10 +134,30 @@ internal class GlassPressState {
 internal fun Modifier.glassPress(state: GlassPressState): Modifier {
     val scope = rememberCoroutineScope()
     return this
+        // The mouse over it (desktop): the light follows the pointer.
+        .pointerInput(state) {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull() ?: continue
+                    if (change.type != androidx.compose.ui.input.pointer.PointerType.Mouse) continue
+                    when (event.type) {
+                        androidx.compose.ui.input.pointer.PointerEventType.Enter,
+                        androidx.compose.ui.input.pointer.PointerEventType.Move -> {
+                            if (!change.pressed) state.touch = change.position
+                            if (state.hover.targetValue < 1f) scope.launch { state.hover.animateTo(1f, tween(180)) }
+                        }
+                        androidx.compose.ui.input.pointer.PointerEventType.Exit ->
+                            scope.launch { state.hover.animateTo(0f, tween(260)) }
+                    }
+                }
+            }
+        }
         .pointerInput(state) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                 state.touch = down.position
+                state.anchor = down.position
                 scope.launch { state.press.animateTo(1f, spring(dampingRatio = 0.7f, stiffness = 700f)) }
                 while (true) {
                     val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -157,17 +190,28 @@ internal fun Modifier.glassPress(state: GlassPressState): Modifier {
             scaleY = 1f + swell + abs(dy) / height * 0.55f - abs(dx) / width * 0.10f
             translationX = dx * 0.5f
             translationY = dy * 0.5f
+            val anchor = state.anchor
+            if (anchor.isSpecified) transformOrigin = androidx.compose.ui.graphics.TransformOrigin(
+                (anchor.x / width).coerceIn(0f, 1f), (anchor.y / height).coerceIn(0f, 1f),
+            )
         }
 }
 
 /** Whether this platform draws the liquid glass ([liquidGlassRenderEffect]). */
 internal expect val liquidGlassSupported: Boolean
 
+/**
+ * The liquid glass material is in use: always on the iPhone; on Android (13+) and the
+ * desktop with Settings > Appearance > Liquid Glass Material.
+ */
+internal val liquidGlassOn: Boolean
+    get() = liquidGlassSupported && (AppPlatform.isIos || com.recordlabs.desktop.data.AppSettings.liquidGlassMaterial.value)
+
 /** A recorder for the page under the glass, or null where the glass is not drawn. */
 @Composable
 internal fun rememberGlassBackdrop(onDemand: Boolean = false): GlassBackdrop? {
-    // Android and the desktop: only with Settings > Appearance > Liquid glass navigation.
-    if (!liquidGlassSupported || !(AppPlatform.isIos || com.recordlabs.desktop.data.AppSettings.liquidGlassNavigation.value)) return null
+    // Android and the desktop: only with Settings > Appearance > Liquid Glass Material.
+    if (!liquidGlassOn) return null
     val layer = rememberGraphicsLayer()
     val backdrop = remember(layer) { GlassBackdrop(layer, onDemand) }
     // Other changes under the glass (a picture loading, an animation) show within a
@@ -175,18 +219,29 @@ internal fun rememberGlassBackdrop(onDemand: Boolean = false): GlassBackdrop? {
     LaunchedEffect(backdrop) {
         while (isActive) {
             delay(400)
-            backdrop.version++
+            // Linux in the background (MainWindowActivity.isLite): not refreshed on a timer.
+            // Each refresh drew the whole window again (several glass surfaces, each on its
+            // own timer); the glass still follows anything else that redraws the window.
+            if (!MainWindowActivity.isLite) backdrop.version++
         }
     }
     return backdrop
 }
+
+/**
+ * Where a glass surface or recorded page is. Android: on the screen, since a menu or
+ * the search suggestions are their own window there (window positions of the two
+ * would not line up); elsewhere in the window.
+ */
+private fun androidx.compose.ui.layout.LayoutCoordinates.glassOrigin(): Offset =
+    if (AppPlatform.isAndroid) positionOnScreen() else positionInWindow()
 
 /** Records the page this is on so the glass above it can show it (drawn as before). */
 internal fun Modifier.glassBackdropSource(backdrop: GlassBackdrop?): Modifier =
     if (backdrop == null) this
     else this
         .nestedScroll(backdrop.scrollWatcher)
-        .onGloballyPositioned { backdrop.originInWindow = it.positionInWindow() }
+        .onGloballyPositioned { backdrop.originInWindow = it.glassOrigin() }
         .drawWithContent {
             if (backdrop.onDemand && backdrop.users == 0) {
                 drawContent()
@@ -206,6 +261,8 @@ internal fun Modifier.liquidGlassBackground(
     cornerRadius: androidx.compose.ui.unit.Dp? = null,
     /** A panel: frosted and darker (see [liquidGlassRenderEffect]). */
     frosted: Boolean = false,
+    /** Clear, barely tinted glass (see [liquidGlassRenderEffect]). */
+    clear: Boolean = false,
 ): Modifier {
     if (backdrop == null) return this
     androidx.compose.runtime.DisposableEffect(backdrop) {
@@ -215,14 +272,15 @@ internal fun Modifier.liquidGlassBackground(
     val glass = rememberGraphicsLayer()
     val state = remember { object { var origin = Offset.Zero; var effect: RenderEffect? = null; var effectKey = "" } }
     return this
-        .onGloballyPositioned { state.origin = it.positionInWindow() }
+        .onGloballyPositioned { state.origin = it.glassOrigin() }
         .drawBehind {
             // Redrawn whenever the page under it is recorded again.
             @Suppress("UNUSED_VARIABLE") val version = backdrop.version
             val marginPx = 24.dp.roundToPx()
             val margin = marginPx.toFloat()
-            // Held: the light follows the finger (read here, so it redraws as it moves).
-            val held = press?.press?.value ?: 0f
+            // Held: the light follows the finger (read here, so it redraws as it moves); the
+            // mouse over it lights it more softly.
+            val held = maxOf(press?.press?.value ?: 0f, (press?.hover?.value ?: 0f) * 0.4f)
             val touch = press?.touch ?: Offset.Zero
             val recordSize = IntSize(ceil(size.width + 2 * margin).toInt(), ceil(size.height + 2 * margin).toInt())
             val shift = backdrop.originInWindow - state.origin
@@ -233,7 +291,8 @@ internal fun Modifier.liquidGlassBackground(
             val validTop = (margin + shift.y).coerceAtLeast(0f)
             val validRight = (margin + shift.x + pageSize.width).coerceAtMost(recordSize.width.toFloat())
             val validBottom = (margin + shift.y + pageSize.height).coerceAtMost(recordSize.height.toFloat())
-            val key = "${size.width}x${size.height}|${validLeft.toInt()},${validTop.toInt()},${validRight.toInt()},${validBottom.toInt()}|" +
+            // (The corners are in the key too: a mini player changing shape redraws its glass.)
+            val key = "${size.width}x${size.height}|${cornerRadius?.toPx()}|$clear|${validLeft.toInt()},${validTop.toInt()},${validRight.toInt()},${validBottom.toInt()}|" +
                 if (held > 0.001f) "$held@${touch.x},${touch.y}" else "rest"
             if (state.effect == null || state.effectKey != key) {
                 state.effect = liquidGlassRenderEffect(
@@ -241,6 +300,7 @@ internal fun Modifier.liquidGlassBackground(
                     validLeft, validTop, validRight, validBottom,
                     cornerRadius = cornerRadius?.toPx() ?: -1f,
                     frosted = frosted,
+                    clear = clear,
                 )
                 state.effectKey = key
             }
@@ -325,6 +385,7 @@ uniform float2 validMax;
 uniform float tintMul;     // how much of the page shows through (the dock: 0.60)
 uniform float tintAdd;     // the glass's own grey
 uniform float sat;         // colour boost of the page behind
+uniform float seeThrough;  // 1: a see-through recorded page shows through (clear glass); 0: opaque (the dock)
 
 float sdRound(float2 p, float2 c, float2 h, float r) {
     float2 q = abs(p - c) - (h - r);
@@ -349,10 +410,17 @@ half4 main(float2 coord) {
     // A round lens edge; held, the glass bends a little more (it swells).
     float lens = bend * (1.0 + 0.35 * press) * (1.0 - sqrt(max(1.0 - x * x, 0.0)));
     // The rim shows what is just outside it, bent in; each colour a little apart.
+    // Where the recorded page is see-through (lyrics over the page's own background,
+    // a row of chips), the glass is too: it was made opaque, and showed black there.
+    half4 sr = content.eval(clamp(coord + n * lens * 1.00, validMin, validMax));
+    half4 sg = content.eval(clamp(coord + n * lens * 1.12, validMin, validMax));
+    half4 sb = content.eval(clamp(coord + n * lens * 1.26, validMin, validMax));
+    // One alpha for the three samples (each divided by its own, a faint edge turned into
+    // bright blue or red: the colour fringes by a search box and over glass chips). An
+    // opaque glass (the dock, the search box, menus) reads the page exactly as before.
+    half pa = mix(1.0, clamp((sr.a + sg.a + sb.a) / 3.0, 0.0, 1.0), half(seeThrough));
     half4 col;
-    col.r = content.eval(clamp(coord + n * lens * 1.00, validMin, validMax)).r;
-    col.g = content.eval(clamp(coord + n * lens * 1.12, validMin, validMax)).g;
-    col.b = content.eval(clamp(coord + n * lens * 1.26, validMin, validMax)).b;
+    col.rgb = half3(sr.r, sg.g, sb.b) / max(pa, 0.02);
     col.a = 1.0;
     // More colour, then the dark glass tint (the page still shows through).
     half l = dot(col.rgb, half3(0.299, 0.587, 0.114));
@@ -368,9 +436,28 @@ half4 main(float2 coord) {
     float glow = glowBand * 0.08 * (0.4 + 0.6 * max(facing, 0.0));
     // The finger's light: a soft spot under it while held.
     float spot = press * 0.16 * exp(-dot(toTouch, toTouch) / (2.0 * (34.0 * dpx) * (34.0 * dpx)));
-    col.rgb += half3(rim + glow + spot);
+    // The page's colour as much as the page is there, the light on top in any case
+    // (an opaque page: exactly as before).
+    half light = half(rim + glow + spot);
+    half outA = clamp(max(pa, light), 0.0, 1.0);
+    half3 outRgb = clamp(col.rgb * pa + half3(light), half3(0.0), half3(outA));
     // Soft edge (anti-aliased).
     float cover = clamp(0.5 - d, 0.0, 1.0);
-    return half4(clamp(col.rgb, 0.0, 1.0) * cover, cover);
+    return half4(outRgb * half(cover), outA * half(cover));
 }
 """
+
+/**
+ * Liquid glass that stretches when pulled and lights up under the finger or the mouse,
+ * as the iPhone's dock (see [glassPress]). Unchanged when [backdrop] is null.
+ */
+@Composable
+internal fun Modifier.liquidGlassInteractive(
+    backdrop: GlassBackdrop?,
+    cornerRadius: androidx.compose.ui.unit.Dp? = null,
+    clear: Boolean = false,
+): Modifier {
+    if (backdrop == null) return this
+    val press = remember { GlassPressState() }
+    return this.glassPress(press).liquidGlassBackground(backdrop, press, cornerRadius, clear = clear)
+}

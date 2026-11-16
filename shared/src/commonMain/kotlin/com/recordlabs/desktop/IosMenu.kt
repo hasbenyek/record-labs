@@ -266,7 +266,8 @@ internal fun IosMenuDialog(
                     .heightIn(max = (windowHeight - MenuMargin * 2).coerceAtLeast(200.dp))
                     // iPhone glass: a soft shadow even all round (see glassShadow).
                     .then(
-                        if (glassBackdrop != null) Modifier.glassShadow(style.shape, spread = if (dense) 10.dp else 18.dp, strength = 0.28f, drop = 3.dp)
+                        // Liquid glass: no shadow round it (a black rim around the menu).
+                        if (glassBackdrop != null) Modifier
                         else Modifier.shadow(if (dense) 14.dp else 28.dp, style.shape, ambientColor = Color.Black.copy(alpha = 0.4f), spotColor = Color.Black.copy(alpha = 0.5f)),
                     )
                     // iPhone: liquid glass over the app (frosted, so the rows read over

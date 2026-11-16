@@ -49,6 +49,10 @@ object LineIcons {
     val TextSize: ImageVector by lazy { icon("TextSize", false to "M3.5 18.5L8 6.5l4.5 12M5.2 14.2h5.6", false to "M14.5 18.5l3-7.5l3 7.5M15.6 15.9h3.8") }
     val Translate: ImageVector by lazy { icon("Translate", false to "M4 5.5h9M8.5 4v1.5M11 5.5c-0.8 3.6-3.4 6.5-6.5 8M6.6 8.4c1.1 2 2.8 3.6 4.9 4.6", false to "M12.5 20l3.75-9l3.75 9M13.9 17h4.7") }
     val Globe: ImageVector by lazy { icon("Globe", false to "M12 21a9 9 0 1 0 0-18a9 9 0 1 0 0 18z", false to "M3 12h18", false to "M12 3c2.5 2.6 3.7 5.6 3.7 9s-1.2 6.4-3.7 9c-2.5-2.6-3.7-5.6-3.7-9S9.5 5.6 12 3z") }
+    /** Recognize the song playing around: a sound wave (Record Labs' own mark). */
+    val Listen: ImageVector by lazy { icon("Listen", false to "M3.5 10.5v3", false to "M7.25 7.5v9", false to "M11 4v16", false to "M14.75 8v8", false to "M18.5 5.5v13", false to "M21.5 10.5v3") }
+    val Photo: ImageVector by lazy { icon("Photo", false to "M5 4.5h14A1.5 1.5 0 0 1 20.5 6v12a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18V6A1.5 1.5 0 0 1 5 4.5z", false to "M3.5 16l5-5l4.5 4.5l2.5-2.5l5 5", false to "M15.5 9.25a1.25 1.25 0 1 0 0-0.01") }
+    val Trash: ImageVector by lazy { icon("Trash", false to "M4.5 7h15", false to "M9.5 7V5h5v2", false to "M6.5 7l1 12.5h9l1-12.5", false to "M10 11v5", false to "M14 11v5") }
     val Pencil: ImageVector by lazy { icon("Pencil", false to "M15.6 4.9l3.5 3.5L8.5 19H5v-3.5z", false to "M13.4 7.1l3.5 3.5") }
     val Refresh: ImageVector by lazy { icon("Refresh", false to "M19.5 12a7.5 7.5 0 1 1-2.2-5.3", false to "M19.5 4.5v4h-4") }
     val Search: ImageVector by lazy { icon("Search", false to "M10.5 17.5a7 7 0 1 0 0-14a7 7 0 1 0 0 14z", false to "M15.6 15.6L20.5 20.5") }

@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PhoneIphone
 import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.VolumeDown
 import androidx.compose.material.icons.filled.VolumeMute
 import androidx.compose.material.icons.filled.VolumeUp
@@ -61,6 +62,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
@@ -379,25 +381,38 @@ internal fun PortraitBottomBar(
         PortraitTabButton(tab == PortraitTab.Lyrics, onLyrics, Modifier.weight(1f)) {
             Icon(appPainter("lyrics_icon.png"), "Lyrics", tint = tint(tab == PortraitTab.Lyrics), modifier = Modifier.size(24.dp))
         }
-        val remote = ConnectOutput.remoteName.takeIf { AppPlatform.isIos }
+        // Every platform (it was the iPhone's): another device plays (Connect).
+        val remote = ConnectOutput.remoteName
         if (remote != null) {
             // Playing on another device (Connect), as Apple Music shows AirPlay: a wide
             // capsule with this device on the left and the one playing on the right.
-            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                BouncyIconButton(onClick = onDevices, modifier = Modifier.width(112.dp).height(54.dp)) {
+            // Pressed or hovered, the capsule itself lights (in its own shape): the round
+            // highlight of the single Devices button showed behind it instead.
+            Box(Modifier.weight(1f).height(54.dp), contentAlignment = Alignment.Center) {
+                PillPressScale(onDevices) { interaction, scale ->
                     Row(
                         Modifier
+                            .graphicsLayer { scaleX = scale(); scaleY = scale() }
                             .width(104.dp)
                             .height(36.dp)
                             .clip(RoundedCornerShape(50))
-                            .background(Color.White.copy(alpha = 0.16f)),
+                            .background(Color.White.copy(alpha = 0.16f))
+                            .clickable(interactionSource = interaction, indication = androidx.compose.foundation.LocalIndication.current, onClick = onDevices)
+                            .semantics { contentDescription = "Connected devices" },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Box(
                             Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(50)).background(Color.White.copy(alpha = 0.16f)),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Icon(Icons.Default.PhoneIphone, "This iPhone", tint = Color.White, modifier = Modifier.size(19.dp))
+                            Icon(
+                                when {
+                                    AppPlatform.isIos -> Icons.Default.PhoneIphone
+                                    AppPlatform.isAndroid -> Icons.Default.PhoneAndroid
+                                    else -> Icons.Default.Computer
+                                },
+                                "This device", tint = Color.White, modifier = Modifier.size(19.dp),
+                            )
                         }
                         Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
                             Icon(
@@ -419,7 +434,7 @@ internal fun PortraitBottomBar(
             Icon(Icons.Default.FormatListBulleted, "Queue", tint = tint(tab == PortraitTab.Queue), modifier = Modifier.size(26.dp))
         }
     }
-    val remote = ConnectOutput.remoteName.takeIf { AppPlatform.isIos }
+    val remote = ConnectOutput.remoteName
     // The line hangs below the buttons in the room above the home indicator: it takes no
     // height, so the page above does not move up while another device plays.
     androidx.compose.animation.AnimatedVisibility(
@@ -432,7 +447,7 @@ internal fun PortraitBottomBar(
         },
     ) {
         Text(
-            "${AppPlatform.deviceName.ifBlank { "iPhone" }} → ${remote.orEmpty()}",
+            "${AppPlatform.deviceName.ifBlank { if (AppPlatform.isIos) "iPhone" else if (AppPlatform.isAndroid) "This phone" else "This computer" }} → ${remote.orEmpty()}",
             color = Color.White.copy(alpha = 0.62f),
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
@@ -445,10 +460,47 @@ internal fun PortraitBottomBar(
 }
 
 /** The device playing instead of this one (Record Labs Connect), or null; set by the app window. */
+/** Record Labs' orange (its icon's): play/pause while another device plays (Connect). */
+internal val RemotePlaybackOrange = androidx.compose.ui.graphics.Color(0xFFEB6235)
+
+@androidx.compose.runtime.Composable
+internal fun playPauseTint(): androidx.compose.ui.graphics.Color =
+    if (ConnectOutput.remoteName != null) RemotePlaybackOrange else androidx.compose.ui.graphics.Color.White
+
 internal object ConnectOutput {
     var remoteName by androidx.compose.runtime.mutableStateOf<String?>(null)
     /** The device playing is a phone (iPhone, Android), not a computer. */
     var remoteIsPhone by androidx.compose.runtime.mutableStateOf(false)
+}
+
+/**
+ * The sink-and-bounce of the round buttons (BouncyIconButton) for a pill drawn by [content]
+ * itself: it gets the interaction source to click with and the scale to draw at.
+ */
+@Composable
+private fun PillPressScale(
+    @Suppress("UNUSED_PARAMETER") onClick: () -> Unit,
+    content: @Composable (androidx.compose.foundation.interaction.MutableInteractionSource, () -> Float) -> Unit,
+) {
+    val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val scale = remember { androidx.compose.animation.core.Animatable(1f) }
+    LaunchedEffect(interaction) {
+        var bounce: kotlinx.coroutines.Job? = null
+        interaction.interactions.collect { event ->
+            when (event) {
+                is androidx.compose.foundation.interaction.PressInteraction.Press -> {
+                    bounce?.cancel()
+                    bounce = launch { scale.animateTo(0.92f, androidx.compose.animation.core.spring(dampingRatio = 1f, stiffness = 1_400f)) }
+                }
+                is androidx.compose.foundation.interaction.PressInteraction.Release,
+                is androidx.compose.foundation.interaction.PressInteraction.Cancel -> {
+                    bounce?.cancel()
+                    bounce = launch { scale.animateTo(1f, androidx.compose.animation.core.spring(dampingRatio = 0.38f, stiffness = 520f)) }
+                }
+            }
+        }
+    }
+    content(interaction) { scale.value }
 }
 
 /** Rounded square above the seek bar on the lyrics page: lyrics translation on / off. */
@@ -611,13 +663,21 @@ internal fun PortraitQueuePanel(
     // exactly at the top, level with the lyrics page's header.)
     val nowIndex = if (played.isEmpty()) 0 else played.size + 2
     val list = rememberLazyListState(initialFirstVisibleItemIndex = nowIndex)
-    val reorder = remember { ReorderState() }
+    // Moving songs (see QueueReorder): the list's gesture, so a song dragged far up or
+    // down keeps moving while the list scrolls along.
+    val reorder = remember { QueueReorder() }
     val upcoming = remember(queue, activeIndex) { queue.drop((activeIndex + 1).coerceAtLeast(0)) }
     val visual = remember { mutableStateOf(upcoming) }
-    LaunchedEffect(upcoming) { if (reorder.draggedId == null) visual.value = upcoming }
+    LaunchedEffect(upcoming, reorder.moving) { if (!reorder.moving) visual.value = upcoming }
     val scope = rememberCoroutineScope()
-    // A new song (or a history entry played): back to the song playing.
-    LaunchedEffect(track.id) { list.scrollToItem(nowIndex) }
+    // The list's height, and the song playing's block: the list always has room below it
+    // for that block to stand at the top (with nothing or little up next, the list ended
+    // early and the history slid down into view above it).
+    val viewportHeight by androidx.compose.runtime.remember { androidx.compose.runtime.derivedStateOf { list.layoutInfo.viewportSize.height } }
+    var nowHeightPx by remember { mutableStateOf(0) }
+    var emptyHeightPx by remember { mutableStateOf(0) }
+    // A new song (or a history entry played), or the list just measured: back to the song playing.
+    LaunchedEffect(track.id, viewportHeight > 0) { list.scrollToItem(nowIndex) }
 
     Box(
         modifier
@@ -634,7 +694,7 @@ internal fun PortraitQueuePanel(
                             val event = awaitPointerEvent(PointerEventPass.Initial)
                             val change = event.changes.firstOrNull { it.id == down.id } ?: break
                             if (!change.pressed) break
-                            if (reorder.active) return@awaitEachGesture
+                            if (reorder.pressed) return@awaitEachGesture
                             val delta = change.positionChange()
                             if (!dragging) {
                                 totalY += delta.y
@@ -649,9 +709,31 @@ internal fun PortraitQueuePanel(
             ),
     ) {
         LazyColumn(
-            Modifier.fillMaxSize().bottomFade(),
+            Modifier.fillMaxSize()
+                .queueReorder(
+                    state = list,
+                    reorder = reorder,
+                    handleWidth = 64.dp,
+                    isMovable = { key -> key is String && visual.value.any { it.id == key } },
+                    onReorder = { moved, target ->
+                        val from = visual.value.indexOfFirst { it.id == moved }
+                        val to = visual.value.indexOfFirst { it.id == target }
+                        if (from >= 0 && to >= 0 && from != to) {
+                            visual.value = visual.value.toMutableList().apply { add(to, removeAt(from)) }
+                        }
+                    },
+                    onDrop = { moved ->
+                        val newIndex = visual.value.indexOfFirst { it.id == moved }
+                        if (newIndex >= 0 && newIndex != upcoming.indexOfFirst { it.id == moved }) {
+                            onMove(moved as String, activeIndex + 1 + newIndex)
+                        }
+                    },
+                    onRemove = { removed -> onRemove(removed as String) },
+                    onCancel = { visual.value = upcoming },
+                )
+                .bottomFade(),
             state = list,
-            userScrollEnabled = !reorder.active,
+            userScrollEnabled = !reorder.pressed,
             contentPadding = PaddingValues(bottom = 24.dp),
         ) {
             if (played.isNotEmpty()) {
@@ -675,7 +757,7 @@ internal fun PortraitQueuePanel(
                 item(key = "history-gap") { Spacer(Modifier.height(14.dp)) }
             }
             item(key = "now-playing") {
-                Column(Modifier.fillMaxWidth()) {
+                Column(Modifier.fillMaxWidth().onSizeChanged { nowHeightPx = it.height }) {
                     PortraitMiniHeader(track, isLiked, onToggleLiked, onMore)
                     Spacer(Modifier.height(16.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -697,137 +779,67 @@ internal fun PortraitQueuePanel(
             }
             if (visual.value.isEmpty()) {
                 item(key = "nothing-next") {
-                    Box(Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
+                    Box(Modifier.fillMaxWidth().onSizeChanged { emptyHeightPx = it.height }.padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
                         Text("Nothing up next", color = PortraitDim, fontSize = 14.sp)
                     }
                 }
             } else {
-                upNextItems(queue, activeIndex, upcoming, visual, list, reorder, scope, onSelect, onMove, onRemove)
+                upNextItems(queue, visual, reorder, onSelect)
+            }
+            // Room below a short list (none for a long one), so the song playing stays at the top.
+            item(key = "end-room") {
+                val density = androidx.compose.ui.platform.LocalDensity.current
+                val rows = visual.value.size
+                val below = if (rows == 0) emptyHeightPx else rows * with(density) { 60.dp.roundToPx() }
+                val room = (viewportHeight - nowHeightPx - below - with(density) { 24.dp.roundToPx() }).coerceAtLeast(0)
+                Spacer(Modifier.height(with(density) { room.toDp() }))
+            }
+        }
+        QueueReorderGhost(reorder) { key ->
+            visual.value.firstOrNull { it.id == key }?.let { moved ->
+                Box(
+                    Modifier.fillMaxSize()
+                        .graphicsLayer {
+                            alpha = if (reorder.axis == 2) (1f - abs(reorder.dragX) / (96.dp.toPx() * 2.2f)).coerceIn(0.3f, 1f) else 1f
+                            scaleX = 1.02f
+                            scaleY = 1.02f
+                        }
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xF22B2D33)),
+                ) {
+                    QueueSongRow(moved, Modifier.padding(start = 2.dp)) {
+                        Box(Modifier.width(56.dp).height(48.dp), contentAlignment = Alignment.Center) { ReorderGrip() }
+                    }
+                }
             }
         }
     }
 }
 
-/** Shared by the rows and the panel: a song is being moved, so the panel must not scroll. */
-private class ReorderState {
-    var active by mutableStateOf(false)
-    var draggedId by mutableStateOf<String?>(null)
-    var offsetY by mutableStateOf(0f)
-    var offsetX by mutableStateOf(0f)
-}
-
 /** The songs after the one playing, as rows of the queue list (see [PortraitQueuePanel]). */
 private fun androidx.compose.foundation.lazy.LazyListScope.upNextItems(
     queue: List<Track>,
-    activeIndex: Int,
-    upcoming: List<Track>,
     visualState: androidx.compose.runtime.MutableState<List<Track>>,
-    state: LazyListState,
-    reorder: ReorderState,
-    scope: kotlinx.coroutines.CoroutineScope,
+    reorder: QueueReorder,
     onSelect: (Int) -> Unit,
-    onMove: (String, Int) -> Unit,
-    onRemove: (String) -> Unit,
 ) {
-    var visual by visualState
-        items(visual, key = Track::id) { item ->
-            val density = androidx.compose.ui.platform.LocalDensity.current
-            val removeDistance = with(density) { 96.dp.toPx() }
-            val gripWidth = with(density) { 64.dp.toPx() }
-            val dragged = reorder.draggedId == item.id
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .zIndex(if (dragged) 1f else 0f)
-                    .then(if (dragged) Modifier else Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null))
-                    .graphicsLayer {
-                        if (dragged) {
-                            translationY = reorder.offsetY
-                            translationX = reorder.offsetX.coerceAtMost(0f)
-                            alpha = (1f - abs(reorder.offsetX) / (removeDistance * 2.2f)).coerceIn(0.3f, 1f)
-                            scaleX = 1.02f
-                            scaleY = 1.02f
-                        }
-                    }
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(if (dragged) Color.White.copy(alpha = 0.10f) else Color.Transparent)
-                    .pointerInput(item.id) {
-                        // Only the grip (right edge) moves a song; the rest of the row
-                        // plays it or scrolls the list.
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            if (down.position.x < size.width - gripWidth) return@awaitEachGesture
-                            down.consume()
-                            reorder.active = true
-                            reorder.draggedId = item.id
-                            reorder.offsetX = 0f
-                            reorder.offsetY = 0f
-                            var axis = 0 // 0 undecided, 1 vertical, 2 sideways
-                            var pendingX = 0f
-                            var pendingY = 0f
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                if (!change.pressed) break
-                                val delta = change.positionChange()
-                                change.consume()
-                                if (axis == 0) {
-                                    pendingX += delta.x
-                                    pendingY += delta.y
-                                    if (abs(pendingX) + abs(pendingY) < viewConfiguration.touchSlop) continue
-                                    axis = if (abs(pendingX) > abs(pendingY)) 2 else 1
-                                    if (axis == 2) reorder.offsetX = pendingX else reorder.offsetY = pendingY
-                                    continue
-                                }
-                                if (axis == 2) {
-                                    reorder.offsetX += delta.x
-                                    continue
-                                }
-                                reorder.offsetY += delta.y
-                                // Swap with the row under the dragged row's centre.
-                                val items = state.layoutInfo.visibleItemsInfo
-                                val me = items.firstOrNull { it.key == item.id } ?: continue
-                                val centre = me.offset + reorder.offsetY + me.size / 2f
-                                val target = items.firstOrNull { it.key != item.id && centre >= it.offset && centre <= it.offset + it.size }
-                                if (target != null) {
-                                    val from = visual.indexOfFirst { it.id == item.id }
-                                    val to = visual.indexOfFirst { it.id == target.key }
-                                    if (from >= 0 && to >= 0) {
-                                        visual = visual.toMutableList().apply { add(to, removeAt(from)) }
-                                        reorder.offsetY += (me.offset - target.offset).toFloat()
-                                    }
-                                }
-                                // Near the edges the list scrolls along.
-                                val viewport = state.layoutInfo.viewportEndOffset
-                                val edge = me.size * 0.8f
-                                when {
-                                    centre < edge -> scope.launch { state.scrollBy(-24f) }
-                                    centre > viewport - edge -> scope.launch { state.scrollBy(24f) }
-                                }
-                            }
-                            when {
-                                axis == 2 && reorder.offsetX <= -removeDistance -> onRemove(item.id)
-                                axis == 1 -> {
-                                    val newIndex = visual.indexOfFirst { it.id == item.id }
-                                    if (newIndex >= 0 && newIndex != upcoming.indexOfFirst { it.id == item.id }) {
-                                        onMove(item.id, activeIndex + 1 + newIndex)
-                                    }
-                                }
-                            }
-                            if (axis != 1) visual = upcoming
-                            reorder.offsetX = 0f
-                            reorder.offsetY = 0f
-                            reorder.draggedId = null
-                            reorder.active = false
-                        }
-                    }
-                    .clickable(enabled = reorder.draggedId == null) {
-                        queue.indexOfFirst { it.id == item.id }.takeIf { it >= 0 }?.let(onSelect)
-                    },
-            ) {
-                QueueSongRow(item, Modifier.padding(start = 2.dp)) {
-                    Box(Modifier.width(56.dp).height(48.dp), contentAlignment = Alignment.Center) { ReorderGrip() }
-                }
+    val visual by visualState
+    items(visual, key = Track::id) { item ->
+        // The moved song's place in the list (it is drawn over the list: QueueReorderGhost).
+        val dragged = reorder.draggedKey == item.id
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .animateItem(fadeInSpec = null, fadeOutSpec = null)
+                .graphicsLayer { alpha = if (dragged) 0f else 1f }
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(enabled = !reorder.moving) {
+                    queue.indexOfFirst { it.id == item.id }.takeIf { it >= 0 }?.let(onSelect)
+                },
+        ) {
+            QueueSongRow(item, Modifier.padding(start = 2.dp)) {
+                Box(Modifier.width(56.dp).height(48.dp), contentAlignment = Alignment.Center) { ReorderGrip() }
             }
         }
+    }
 }

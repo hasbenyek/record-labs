@@ -27,13 +27,19 @@ data class Track(
 val Track.playsAsIs: Boolean
     get() = isOfficial || !musicVideoType.isNullOrBlank()
 
+/** What a track's artist line reads when YouTube's answer named none. */
+const val UNKNOWN_ARTIST = "Unknown artist"
+
+/** Not a real artist name: none was given ([UNKNOWN_ARTIST], or "YouTube Music" as earlier versions put it). */
+fun String.isPlaceholderArtist(): Boolean = trim().let { it.equals(UNKNOWN_ARTIST, true) || it.equals("YouTube Music", true) }
+
 /**
  * The artist is not known: YouTube's answer had no artist (shown as "YouTube
  * Music"), or a media-type word was read as the artist. Lyrics need the real one.
  */
 val Track.hasUnknownArtist: Boolean
     get() = localPath == null && artist.trim().let { name ->
-        name.isBlank() || name.equals("YouTube Music", true) ||
+        name.isBlank() || name.isPlaceholderArtist() ||
             name.lowercase() in setOf("song", "video", "lagu", "single", "episode", "unknown artist")
     }
 

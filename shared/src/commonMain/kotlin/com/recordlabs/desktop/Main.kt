@@ -25,6 +25,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -44,6 +45,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -89,6 +91,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.CompositingStrategy
@@ -124,6 +127,7 @@ import androidx.compose.material.TextField
 import androidx.compose.material.TextFieldDefaults
 import androidx.compose.material.TextButton
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.PhoneIphone
 import androidx.compose.material.icons.filled.Block
@@ -159,6 +163,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QueueMusic
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
@@ -233,14 +238,19 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.unit.offset
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import com.recordlabs.desktop.data.WindowsMusicRepository
+import com.recordlabs.desktop.data.isLikedMusic
+import com.recordlabs.desktop.data.songTotal
+import com.recordlabs.desktop.data.sidebarArtwork
 import com.recordlabs.desktop.data.Track
 import com.recordlabs.desktop.data.catalogKindFor
 import com.recordlabs.desktop.data.playsAsIs
 import com.recordlabs.desktop.data.hasUnknownArtist
+import com.recordlabs.desktop.data.isPlaceholderArtist
 import com.recordlabs.desktop.data.HomeFeed
 import com.recordlabs.desktop.data.HomeChip
 import com.recordlabs.desktop.data.HomeItem
@@ -271,6 +281,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.runtime.SideEffect
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -572,6 +585,8 @@ private enum class ProfilePage {
     LastFm,
     Settings,
     Login,
+    /** Music Recognition History. */
+    Recognitions,
 }
 
 private enum class PlayerDestination { Player, Lyrics }
@@ -669,8 +684,12 @@ internal fun RecordLabsWindow(
     ) {
         val repository = remember { WindowsMusicRepository() }
         // Lyrics of a song whose artist is unknown ("YouTube Music") look the artist up first.
-        LaunchedEffect(repository) { WindowsLyricsProviderRegistry.metadataCompleter = repository::completeTrackMetadata }
-        val mediaPlayer = remember { createPlaybackEngine() }
+        LaunchedEffect(repository) {
+            WindowsLyricsProviderRegistry.metadataCompleter = repository::completeTrackMetadata
+            com.recordlabs.desktop.data.TrackLoudness.fetcher = repository::fetchLoudness
+        }
+        // Normalize volume and Crossfade (Settings > Player and audio) over the platform's player.
+        val mediaPlayer = remember { com.recordlabs.desktop.data.EffectsPlaybackEngine(createPlaybackEngine()) }
         // iPhone: what the first song needs is fetched at launch, and the last song's
         // stream is loaded, so pressing play starts at once.
         LaunchedEffect(repository) {
@@ -690,6 +709,124 @@ internal fun RecordLabsWindow(
         var library by remember { mutableStateOf(libraryStore.snapshot()) }
         var accountSyncGeneration by remember { mutableStateOf(0) }
         val scope = rememberCoroutineScope()
+        // Android: the earlier app's (Record Labs 1.9.x) playlists and liked songs, which stayed
+        // in its own database after the update (its playlists were often only on the phone).
+        LaunchedEffect(libraryStore) {
+            val reader = com.recordlabs.desktop.data.LegacyLibrarySource.reader ?: return@LaunchedEffect
+            if (com.recordlabs.desktop.data.AppSettings.legacyLibraryImported.value) return@LaunchedEffect
+            val read = withContext(IoDispatcher) { runCatching { reader() } }
+            // Could not be read this time: tried again at the next start (nothing of the old
+            // library is given up). Imported playlists go to the account with the next sync.
+            if (read.isFailure) return@LaunchedEffect
+            val legacy = read.getOrNull()
+            if (legacy != null && libraryStore.importLegacy(legacy) >= 0) library = libraryStore.snapshot()
+            com.recordlabs.desktop.data.AppSettings.legacyLibraryImported.value = true
+        }
+        // Playlists made or added to in the app go to the signed-in YouTube Music account too
+        // (they were kept on the device only, and so missing on other devices and after a
+        // reinstall). One change at a time, so a new playlist is never made twice.
+        val playlistSyncLock = remember { kotlinx.coroutines.sync.Mutex() }
+        val playlistSentIds = remember { HashMap<String, MutableSet<String>>() }
+        suspend fun sendPlaylistToAccount(name: String) {
+            val playlist = libraryStore.snapshot().playlists.firstOrNull { it.name == name } ?: return
+            if (playlist.browseId != null) return
+            val ids = playlist.tracks.map { it.id }.filter(String::isNotBlank)
+            val browseId = repository.createAccountPlaylist(playlist.name, ids, playlist.description, playlist.privacy)
+            if (browseId == null) {
+                PlaylistActions.notice("\"${playlist.name}\" is saved on this device only for now: ${repository.lastPlaylistSyncError ?: "your account did not take it"}")
+                return
+            }
+            libraryStore.linkPlaylist(playlist.name, browseId)
+            playlistSentIds.getOrPut(browseId) { HashSet() }.addAll(ids)
+            // On the account now (a backup, private unless chosen otherwise): its songs are not
+            // kept on this device any more; they load from YouTube Music when it is opened.
+            libraryStore.releasePlaylistTracks(playlist.name)
+            library = libraryStore.snapshot()
+        }
+        // The account's playlists into the Library, and the Library's playlists still only on
+        // this device (made while signed out, or brought over from the earlier Android app)
+        // backed up to the account, private. One of the same name already there is the same
+        // playlist (an earlier backup): they are joined, not made twice.
+        // Playlists YouTube Music said still exist, by id, and when (see syncAccountPlaylists).
+        val playlistsKnownToExist = remember { HashMap<String, Long>() }
+        suspend fun syncAccountPlaylists(remote: com.recordlabs.desktop.data.GoogleLibrarySnapshot) {
+            // The account's whole list, read as the account: the Library follows it (a
+            // playlist deleted on YouTube Music or another device leaves here too). As the
+            // account: its own Liked Music card is there, or a playlist this Library got
+            // from the account is.
+            val linkedHere = libraryStore.snapshot().playlists.mapNotNull { it.browseId }.toSet()
+            val followAccount = remote.playlistsComplete &&
+                (remote.accountView || remote.playlists.any { it.browseId != null && !it.isLikedMusic() && it.browseId in linkedHere })
+            // A Library playlist linked to the account but missing from its list: asked of
+            // YouTube Music itself, and removed here when it no longer exists there (deleted
+            // on YouTube Music or from another device). One linked from here in the last
+            // two minutes is left alone (the account's list can lag behind), and one found
+            // to exist is not asked about again for 10 minutes.
+            // (When the account's whole list was read, mergeRemote follows it by itself.)
+            if (remote.playlists.isNotEmpty() && !followAccount) {
+                val now = currentTimeMillis()
+                val listed = remote.playlists.mapNotNull { it.browseId?.removePrefix("VL") }.toSet()
+                val missing = libraryStore.snapshot().playlists.filter { playlist ->
+                    val id = playlist.browseId?.removePrefix("VL") ?: return@filter false
+                    !playlist.isLikedMusic() && id !in listed && now - playlist.linkedAtMs > 2 * 60_000L &&
+                        now - (playlistsKnownToExist[id] ?: 0L) > 10 * 60_000L
+                }
+                for (playlist in missing) {
+                    val id = playlist.browseId!!.removePrefix("VL")
+                    when (repository.accountPlaylistExists(id)) {
+                        false -> {
+                            libraryStore.removePlaylist(playlist.name)
+                            playlistsKnownToExist.remove(id)
+                        }
+                        true -> playlistsKnownToExist[id] = now
+                        null -> Unit
+                    }
+                }
+            }
+            libraryStore.mergeRemote(if (WindowsPreferences.autoSync()) remote.liked else emptyList(), remote.playlists, followAccount)
+            library = libraryStore.snapshot()
+            var joined = false
+            for (local in libraryStore.localOnlyPlaylists()) {
+                val same = remote.playlists.firstOrNull { it.browseId != null && it.name.trim().equals(local.name.trim(), ignoreCase = true) }
+                if (same != null) {
+                    libraryStore.linkPlaylist(local.name, same.browseId!!)
+                    joined = true
+                } else {
+                    playlistSyncLock.withLock { sendPlaylistToAccount(local.name) }
+                }
+            }
+            if (joined) libraryStore.mergeRemote(emptyList(), remote.playlists, followAccount)
+            library = libraryStore.snapshot()
+        }
+        // The Library opened: the account's playlists again (made on YouTube Music meanwhile),
+        // at most every 30 s.
+        var lastPlaylistRefreshMs by remember { mutableStateOf(0L) }
+        suspend fun refreshAccountPlaylists() {
+            if (WindowsPreferences.googleSession() == null) return
+            val now = currentTimeMillis()
+            if (now - lastPlaylistRefreshMs < 30_000L) return
+            lastPlaylistRefreshMs = now
+            runCatching { repository.googleLibrary() }.onSuccess { syncAccountPlaylists(it) }
+        }
+        fun syncPlaylistCreated(name: String) {
+            if (WindowsPreferences.googleSession() == null) return
+            scope.launch { playlistSyncLock.withLock { sendPlaylistToAccount(name) } }
+        }
+        fun syncTrackAddedToPlaylist(name: String, track: Track) {
+            if (WindowsPreferences.googleSession() == null || track.id.isBlank()) return
+            scope.launch {
+                playlistSyncLock.withLock {
+                    val playlist = libraryStore.snapshot().playlists.firstOrNull { it.name == name } ?: return@withLock
+                    val browseId = playlist.browseId
+                    if (browseId == null) {
+                        sendPlaylistToAccount(name)
+                    } else {
+                        val sent = playlistSentIds.getOrPut(browseId) { HashSet() }
+                        if (track.id !in sent && repository.addToAccountPlaylist(browseId, listOf(track.id))) sent += track.id
+                    }
+                }
+            }
+        }
         var homeFeed by remember { mutableStateOf<HomeFeed?>(null) }
         var homeLoading by remember { mutableStateOf(true) }
         var homeError by remember { mutableStateOf<String?>(null) }
@@ -742,6 +879,14 @@ internal fun RecordLabsWindow(
         }
         val connectRemoteOwnerId by WindowsRecordLabsConnect.remoteOwnerId.collectAsState()
         val connectDevices by WindowsRecordLabsConnect.devices.collectAsState()
+        // Playback moved to another device, or back here: said in the message bubble.
+        var lastConnectOwner by remember { mutableStateOf(connectRemoteOwnerId) }
+        LaunchedEffect(connectRemoteOwnerId) {
+            if (connectRemoteOwnerId == lastConnectOwner) return@LaunchedEffect
+            lastConnectOwner = connectRemoteOwnerId
+            val name = connectRemoteOwnerId?.let { id -> connectDevices.firstOrNull { it.id == id }?.name ?: "another device" }
+            playbackNotice = if (name != null) "Playing on $name" else "Playing on this device"
+        }
         val connectDiscovery by WindowsRecordLabsConnect.discoveryStatus.collectAsState()
         // The device playing instead of this one (Connect), for the player's devices button.
         androidx.compose.runtime.SideEffect {
@@ -828,6 +973,9 @@ internal fun RecordLabsWindow(
         // The room's short notices (a suggestion arrived, the host added yours...).
         val listenTogetherNotice by WindowsListenTogetherClient.notice.collectAsState()
         val listenTogetherGuestCommand by WindowsListenTogetherClient.guestCommand.collectAsState()
+        // A listener the host lets control playback: plays and arranges songs as the host.
+        val listenGuestControlsAllowed by WindowsListenTogetherClient.guestControlsAllowed.collectAsState()
+        val listenTogetherUsers by WindowsListenTogetherClient.users.collectAsState()
         // Collected here rather than read in composition: each playback sample
         // (several a second) then only updates the state that changed.
         LaunchedEffect(mediaPlayer, currentTrack?.id) {
@@ -839,7 +987,15 @@ internal fun RecordLabsWindow(
                     // so writing every poll value causes 4 unnecessary recompositions/sec.
                     // isPlaying, duration, and loading always update immediately.
                     val newPos = nativePlayback.positionMs
-                    if (kotlin.math.abs(newPos - playbackPositionMs) > 100L || newPos == 0L) {
+                    val clock = MainWindowActivity.LiteClock
+                    val sampleJumped = AppPlatform.isLinux && clock.sample(newPos, nativePlayback.isPlaying, nanoTime())
+                    if (MainWindowActivity.isLite) {
+                        // Linux in the background: the position goes out only when it changes
+                        // something on screen (see MainWindowActivity.LiteClock); the floating
+                        // lyrics get it on their own.
+                        if (sampleJumped || clock.mainDue(playbackPositionMs, newPos)) playbackPositionMs = newPos
+                        if (sampleJumped || clock.floatingDue(FloatingLyricsState.positionMs, newPos)) FloatingLyricsState.positionMs = newPos
+                    } else if (kotlin.math.abs(newPos - playbackPositionMs) > 100L || newPos == 0L) {
                         playbackPositionMs = newPos
                     }
                     val realDuration = nativePlayback.durationMs
@@ -978,6 +1134,31 @@ internal fun RecordLabsWindow(
                     }.getOrNull()
                 } }
                 
+                // The picks made from what the account played (on every device) and from this
+                // app's history: started now, beside YouTube's pages (they take a while: a few
+                // radios), and put in place as soon as they are ready.
+                val personalJob = scope.async {
+                    val accountHistory = if (accountHome) runCatching { repository.accountHistory() }.getOrDefault(emptyList()) else emptyList()
+                    runCatching { repository.personalizedHome(library.history, library.liked, accountHistory) }.getOrDefault(emptyList())
+                }
+                // Signed in: the account's own shelves first (Speed dial, Quick picks…), the
+                // picks from what it played right after them, then the rest of the account's
+                // Home, and the general editorial playlists (the same for everyone in the
+                // country: Today's …, All Time Hits) last.
+                fun arranged(feed: HomeFeed, personalized: List<com.recordlabs.desktop.data.HomeShelf>): HomeFeed {
+                    if (!accountHome) return feed
+                    val accountTitles = feed.shelves.mapTo(HashSet()) { it.title.trim().lowercase() }
+                    val ownPicks = personalized.filter { it.title.trim().lowercase() !in accountTitles }
+                    val (editorial, accountOwn) = feed.shelves.partition { it.isEditorialShelf() }
+                    // Up to the account's Quick picks when it is near the top.
+                    val quickPicksAt = accountOwn.indexOfFirst { it.layout == com.recordlabs.desktop.data.HomeShelfLayout.List }
+                    val leading = if (quickPicksAt in 0..3) accountOwn.take(quickPicksAt + 1)
+                        else accountOwn.takeWhile { it.isSpeedDialShelf() }.ifEmpty { accountOwn.take(1) }
+                    return feed.copy(shelves = (leading + ownPicks + accountOwn.drop(leading.size) + editorial).distinctBy { it.title })
+                }
+                suspend fun shown(feed: HomeFeed): HomeFeed =
+                    if (accountHome && personalJob.isCompleted) arranged(feed, personalJob.await()) else feed
+
                 var currentContinuation = currentFeed.continuation
                 var loops = 0
                 while (currentContinuation != null && loops < 10) {
@@ -997,7 +1178,7 @@ internal fun RecordLabsWindow(
                             shelves = currentFeed!!.shelves + more.shelves,
                             continuation = more.continuation
                         )
-                        if (!isRefresh) homeFeed = currentFeed
+                        if (!isRefresh) homeFeed = shown(currentFeed!!)
                         currentContinuation = more.continuation
                     } else {
                         break
@@ -1006,18 +1187,14 @@ internal fun RecordLabsWindow(
                 
                 val supplemental = if (accountHome) emptyList()
                     else runCatching { repository.homeSupplement() }.getOrDefault(emptyList())
-                val personalized = runCatching { repository.personalizedHome(library.history, library.liked) }.getOrDefault(emptyList())
+                val personalized = personalJob.await()
                 val intlShelf = intlJob.await()
 
                 if (accountHome) {
                     // The account's Home first, as YouTube Music gives it; this app's own picks
                     // (from what was played here) only after it, and only those it lacks.
-                    val accountTitles = currentFeed!!.shelves.mapTo(HashSet()) { it.title.trim().lowercase() }
-                    val ownPicks = personalized.filter { it.title.trim().lowercase() !in accountTitles }
-                    if (ownPicks.isNotEmpty()) {
-                        currentFeed = currentFeed!!.copy(shelves = (currentFeed!!.shelves + ownPicks).distinctBy { it.title })
-                        if (!isRefresh) homeFeed = currentFeed
-                    }
+                    currentFeed = arranged(currentFeed!!, personalized)
+                    if (!isRefresh) homeFeed = currentFeed
                 } else {
                     val extraShelves = mutableListOf<com.recordlabs.desktop.data.HomeShelf>()
                     if (intlShelf != null) extraShelves.add(intlShelf)
@@ -1077,13 +1254,23 @@ internal fun RecordLabsWindow(
             }
             performHomeLoad(null, false)
         }
+        // Desktop: the session's cookies refreshed by Google every 10 minutes, as a signed-in
+        // browser tab does (a session never refreshed was refused for uploads).
+        LaunchedEffect(repository, accountSyncGeneration) {
+            while (true) {
+                if (WindowsPreferences.googleSession() != null) repository.rotateGoogleCookies()
+                delay(10 * 60_000L)
+            }
+        }
         LaunchedEffect(repository, accountSyncGeneration) {
             // Signed in (or out) just now: Home is loaded again at once, as the account's
             // own feed (its YouTube Music taste), without waiting for the library sync
             // below (slow on a big library) or needing auto sync on. At launch
             // (generation 0) Home is loaded by the effect above.
             if (accountSyncGeneration > 0) launch { performHomeLoad(null, true) }
-            if (WindowsPreferences.googleSession() != null && WindowsPreferences.autoSync()) {
+            // Signed in: the account's playlists always (they are kept there, not here); the
+            // liked songs with auto sync on, as before.
+            if (WindowsPreferences.googleSession() != null) {
                 runCatching {
                     if (!repository.validateGoogleSession()) {
                         val adopted = WindowsPreferences.adoptLatestSession()
@@ -1095,9 +1282,8 @@ internal fun RecordLabsWindow(
                     repository.googleAccountProfile()
                     repository.googleLibrary()
                 }.onSuccess { remote ->
-                    libraryStore.mergeRemote(remote.liked, remote.playlists)
-                    library = libraryStore.snapshot()
                     if (accountSyncGeneration == 0) performHomeLoad(null, false)
+                    syncAccountPlaylists(remote)
                 }
             }
         }
@@ -1305,13 +1491,13 @@ internal fun RecordLabsWindow(
             // audio version; a chosen song or music video is played exactly as picked.
             // Android plays the chosen item at once, like the original Android app.
             if (!track.playsAsIs && !AppPlatform.isPhone) {
-                playbackNotice = "Mencari audio resmi YouTube Music…"
+                playbackNotice = "Mencari audio resmi…"
                 scope.launch {
                     val official = runCatching { repository.resolveOfficialTrack(track) }.getOrNull()
                     // No confident official audio: the picked item itself plays (never a
                     // different song).
                     val chosen = official ?: track.copy(isOfficial = true)
-                    if (playbackNotice == "Mencari audio resmi YouTube Music…") playbackNotice = null
+                    if (playbackNotice == "Mencari audio resmi…") playbackNotice = null
                     val officialQueue = queue.map { if (it.id == track.id) chosen else it }
                     playTrack(chosen, officialQueue)
                 }
@@ -1319,6 +1505,12 @@ internal fun RecordLabsWindow(
             }
             if (WindowsListenTogetherClient.isGuestNow()
             ) {
+                // Allowed to control playback: it plays for the whole room, as the host's tap.
+                if (listenGuestControlsAllowed) {
+                    WindowsListenTogetherClient.sendGuestTrackCommand("PLAY_NOW", track)
+                    playbackNotice = "Playing \"${track.title}\" for the room"
+                    return
+                }
                 WindowsListenTogetherClient.suggestTrack(track)
                 playbackNotice = "Suggestion sent to the host"
                 return
@@ -1418,6 +1610,11 @@ internal fun RecordLabsWindow(
                 return
             }
             if (listenTogetherInRoom && !listenTogetherIsHost) {
+                if (listenGuestControlsAllowed) {
+                    WindowsListenTogetherClient.sendGuestTrackCommand("QUEUE_NEXT", track)
+                    playbackNotice = "Added \"${track.title}\" to play next"
+                    return
+                }
                 WindowsListenTogetherClient.suggestTrack(track)
                 playbackNotice = "Suggestion sent to the host"
                 return
@@ -1479,7 +1676,8 @@ internal fun RecordLabsWindow(
 
         /** In a Listen Together room only the host changes the queue (a listener's copy follows it). */
         fun guestQueueLocked(): Boolean {
-            val locked = WindowsListenTogetherClient.isGuestNow()
+            // Unless the host lets listeners control playback: then they arrange it too.
+            val locked = WindowsListenTogetherClient.isGuestNow() && !listenGuestControlsAllowed
             if (locked) playbackNotice = "Only the host can change the queue · tap a song to suggest it"
             return locked
         }
@@ -1493,6 +1691,14 @@ internal fun RecordLabsWindow(
             val safeTarget = to.coerceIn((activeIndex + 1).coerceAtMost(playbackQueue.lastIndex), playbackQueue.lastIndex)
             if (from == safeTarget) return
             val activeId = currentTrack?.id
+            if (WindowsListenTogetherClient.isGuestNow()) {
+                // A listener with playback controls: the host moves it (the room's queue is
+                // the host's), counted from the current song; shown here at once.
+                WindowsListenTogetherClient.sendGuestCommand("QUEUE_MOVE:$trackId:${safeTarget - activeIndex}")
+                playbackQueue = playbackQueue.toMutableList().apply { add(safeTarget, removeAt(from)) }
+                playbackQueueIndex = playbackQueue.indexOfFirst { it.id == activeId }.coerceAtLeast(0)
+                return
+            }
             if (WindowsRecordLabsConnect.sendQueueMove(trackId, safeTarget)) {
                 // Keep the controller UI optimistic while the host applies the
                 // command; its next state heartbeat confirms this exact order.
@@ -1513,6 +1719,12 @@ internal fun RecordLabsWindow(
             val index = playbackQueue.indexOfFirst { it.id == trackId }
             if (index !in playbackQueue.indices || playbackQueue[index].id == currentTrack?.id) return
             val activeId = currentTrack?.id
+            if (WindowsListenTogetherClient.isGuestNow()) {
+                WindowsListenTogetherClient.sendGuestCommand("QUEUE_REMOVE:$trackId")
+                playbackQueue = playbackQueue.toMutableList().apply { removeAt(index) }
+                playbackQueueIndex = playbackQueue.indexOfFirst { it.id == activeId }.coerceAtLeast(0)
+                return
+            }
             playbackQueue = playbackQueue.toMutableList().apply { removeAt(index) }
             playbackQueueIndex = playbackQueue.indexOfFirst { it.id == activeId }.coerceAtLeast(0)
             manualQueueTailIndex = manualQueueTailIndex.coerceIn(playbackQueueIndex, playbackQueue.lastIndex.coerceAtLeast(0))
@@ -1563,7 +1775,7 @@ internal fun RecordLabsWindow(
                 val seed = item.track
                 playTrack(seed)
                 scope.launch {
-                    val radio = runCatching { repository.nextRadioQueue(seed.id) }.getOrDefault(emptyList())
+                    val radio = runCatching { repository.freshRadioQueue(seed.id) }.getOrDefault(emptyList())
                     if (currentTrack?.id == seed.id && radio.isNotEmpty()) {
                         playbackQueue = (listOf(seed) + radio).distinctBy { it.id }
                         playbackQueueIndex = 0
@@ -1577,7 +1789,7 @@ internal fun RecordLabsWindow(
                 currentTrack = Track(
                     id = "pending:${item.title}",
                     title = item.title,
-                    artist = item.subtitle.ifBlank { "YouTube Music" },
+                    artist = item.subtitle.ifBlank { com.recordlabs.desktop.data.UNKNOWN_ARTIST },
                     artworkUrl = item.artworkUrl,
                 )
                 isPlaying = false
@@ -1616,7 +1828,7 @@ internal fun RecordLabsWindow(
             if (queuePrefetching || remaining >= 24) return@LaunchedEffect
             queuePrefetching = true
             try {
-                val radio = runCatching { repository.nextRadioQueue(seed.id) }.getOrDefault(emptyList())
+                val radio = runCatching { repository.freshRadioQueue(seed.id) }.getOrDefault(emptyList())
                 if (currentTrack?.id == seed.id && radio.isNotEmpty()) {
                     val activeId = currentTrack?.id
                     playbackQueue = (playbackQueue + radio)
@@ -1798,7 +2010,7 @@ internal fun RecordLabsWindow(
             } else if (offset > 0 && com.recordlabs.desktop.data.AppSettings.autoLoadMore.value) {
                 currentTrack?.id?.let { currentId ->
                     scope.launch {
-                        val nextRadio = runCatching { repository.nextRadioQueue(currentId) }.getOrDefault(emptyList())
+                        val nextRadio = runCatching { repository.freshRadioQueue(currentId) }.getOrDefault(emptyList())
                         if (nextRadio.isNotEmpty()) {
                             val newQueue = playbackQueue + nextRadio
                             playbackQueue = newQueue
@@ -2293,6 +2505,35 @@ internal fun RecordLabsWindow(
                 section = AppSection.Home
             }
         }
+        // The header's search box searches the Library page on screen (see LibrarySearch).
+        val libraryPageOnScreen = if (
+            section == AppSection.Library && catalogDestination == null && profilePage == null && playerDestination == null
+        ) libraryPageLabel(libraryTarget.value) else null
+        SideEffect { LibrarySearch.headerQuery = searchQuery }
+        SideEffect { PlaylistCovers.update(library.playlists) }
+
+        SideEffect {
+            LibraryHeader.refresh = {
+                lastPlaylistRefreshMs = 0L
+                refreshAccountPlaylists()
+            }
+        }
+        LaunchedEffect(libraryPageOnScreen != null) {
+            // While the Library is open: the account's playlists again every minute (a cover
+            // or name changed on YouTube Music or another device shows here too).
+            while (libraryPageOnScreen != null) {
+                refreshAccountPlaylists()
+                delay(60_000L)
+            }
+        }
+        LaunchedEffect(libraryPageOnScreen) {
+            // A page's filter stays on that page: another page starts unfiltered, and what was
+            // typed on the other pages waits under "All" (LibrarySearch.onPage).
+            LibrarySearch.headerQuery = searchQuery
+            LibrarySearch.onPage(libraryPageOnScreen)
+        }
+        // Enter on a Library page: the page already shows what matches; the keyboard closes.
+        val librarySearchFocus = LocalFocusManager.current
         // Opens a Library page (null = the Library hub) as a step Back can undo.
         // The button of the page already shown (Library, Liked, Downloaded,
         // Playlists) leaves the Library instead.
@@ -2306,6 +2547,143 @@ internal fun RecordLabsWindow(
             pushNavigation(); catalogDestination = null; profilePage = null; playerDestination = null
             section = AppSection.Library
             libraryTarget.value = target
+        }
+        // The Library's playlist screens (PlaylistUi.kt): this device and the account together.
+        var showPlaylistMigration by remember { mutableStateOf(false) }
+        SideEffect {
+            LibraryHeader.back = { if (!navigateBack()) openLibrary(null) }
+            LibraryHeader.migration = { showPlaylistMigration = true }
+            PlaylistActions.notice = { playbackNotice = it }
+            PlaylistActions.create = { title, description, privacy ->
+                libraryStore.createPlaylist(title, description, privacy).also { made ->
+                    if (made) {
+                        library = libraryStore.snapshot()
+                        if (WindowsPreferences.googleSession() == null) playbackNotice = "Saved on this device: it goes to your account when you sign in"
+                        syncPlaylistCreated(title.trim())
+                    }
+                }
+            }
+            PlaylistActions.createImported = { name, tracks ->
+                var title = name.trim()
+                var n = 2
+                while (libraryStore.snapshot().playlists.any { it.name.equals(title, ignoreCase = true) }) title = "${name.trim()} ($n)".also { n++ }
+                if (libraryStore.createPlaylist(title)) {
+                    tracks.forEach { libraryStore.addToPlaylist(title, it) }
+                    library = libraryStore.snapshot()
+                    syncPlaylistCreated(title)
+                    title
+                } else null
+            }
+            PlaylistActions.edit = { name, title, description, privacy ->
+                val before = libraryStore.snapshot().playlists.firstOrNull { it.name == name }
+                libraryStore.updatePlaylist(name, title, description, privacy).also { saved ->
+                    if (saved) {
+                        library = libraryStore.snapshot()
+                        before?.browseId?.let { id ->
+                            scope.launch {
+                                val ok = playlistSyncLock.withLock {
+                                    repository.editAccountPlaylist(
+                                        id,
+                                        title = title.takeIf { it != before.name },
+                                        description = description.takeIf { it != before.description },
+                                        privacy = privacy.takeIf { it != before.privacy },
+                                    )
+                                }
+                                if (!ok) playbackNotice = "Changed here; your account did not take the change"
+                            }
+                        }
+                    }
+                }
+            }
+            PlaylistActions.delete = { playlist ->
+                libraryStore.removePlaylist(playlist.name)
+                library = libraryStore.snapshot()
+                playlist.browseId?.let { id ->
+                    scope.launch {
+                        val ok = playlistSyncLock.withLock { repository.deleteAccountPlaylist(id) }
+                        playbackNotice = if (ok) "Playlist deleted" else "Deleted here; it could not be deleted from your account"
+                    }
+                } ?: run { playbackNotice = "Playlist deleted" }
+            }
+            PlaylistActions.togglePin = { playlist ->
+                libraryStore.togglePlaylistPinned(playlist.name)
+                library = libraryStore.snapshot()
+            }
+            // A playlist kept only on this device is saved to the account first (a link needs
+            // it there); then [action] gets it as it is now, or nothing when that failed (the
+            // reason is shown by sendPlaylistToAccount).
+            fun withAccountPlaylist(playlist: WindowsPlaylist, action: suspend (WindowsPlaylist) -> Unit) {
+                if (WindowsPreferences.googleSession() == null) {
+                    playbackNotice = "Sign in with Google first: the playlist is saved to your account, then shared from there"
+                    return
+                }
+                scope.launch {
+                    var current = libraryStore.snapshot().playlists.firstOrNull { it.name == playlist.name } ?: playlist
+                    if (current.browseId == null) {
+                        playbackNotice = "Saving \"${current.name}\" to your account…"
+                        playlistSyncLock.withLock { sendPlaylistToAccount(current.name) }
+                        current = libraryStore.snapshot().playlists.firstOrNull { it.name == playlist.name } ?: return@launch
+                        if (current.browseId == null) return@launch
+                    }
+                    action(current)
+                }
+            }
+            PlaylistActions.share = { playlist ->
+                withAccountPlaylist(playlist) { current ->
+                    copyToClipboard("https://music.youtube.com/playlist?list=${current.browseId!!.removePrefix("VL")}")
+                    playbackNotice = if (current.privacy == "PRIVATE") "Link copied (private: only you can open it)" else "Link copied"
+                }
+            }
+            PlaylistActions.setCover = { playlist, image ->
+                withAccountPlaylist(playlist) { current ->
+                    val id = current.browseId!!
+                    playbackNotice = if (image != null) "Uploading the cover…" else "Removing the cover…"
+                    val refusal = playlistSyncLock.withLock {
+                        if (image != null) repository.setAccountPlaylistCover(id, image) else repository.removeAccountPlaylistCover(id)
+                    }
+                    if (refusal != null) {
+                        playbackNotice = "The cover was not changed: $refusal"
+                    } else {
+                        libraryStore.setPlaylistCustomCover(current.name, image != null)
+                        playbackNotice = if (image != null) "Cover changed" else "Cover removed"
+                        // The account's new picture of it into the Library.
+                        lastPlaylistRefreshMs = 0L
+                        refreshAccountPlaylists()
+                    }
+                }
+            }
+            PlaylistActions.collaborate = { playlist, on ->
+                withAccountPlaylist(playlist) { current ->
+                    val id = current.browseId!!
+                    if (on) {
+                        // Collaborators cannot open a private playlist: it becomes unlisted
+                        // (anyone with the link), as YouTube Music asks for too.
+                        if (current.privacy == "PRIVATE") {
+                            val made = playlistSyncLock.withLock { repository.editAccountPlaylist(id, privacy = "UNLISTED") }
+                            if (!made) { playbackNotice = "Collaboration needs the playlist unlisted, and your account did not take that"; return@withAccountPlaylist }
+                            libraryStore.setPlaylistPrivacy(current.name, "UNLISTED")
+                        }
+                        playlistSyncLock.withLock { repository.inviteCollaborators(id) }
+                            .onSuccess { link ->
+                                libraryStore.setPlaylistCollaborative(current.name, true)
+                                copyToClipboard(link)
+                                playbackNotice = "Invite link copied: whoever opens it can add songs to \"${current.name}\""
+                            }
+                            .onFailure { playbackNotice = "Collaboration was not turned on: ${it.message}" }
+                    } else {
+                        val refusal = playlistSyncLock.withLock { repository.stopCollaboration(id) }
+                        if (refusal == null) {
+                            libraryStore.setPlaylistCollaborative(current.name, false)
+                            playbackNotice = "Collaboration stopped: its invite links no longer work"
+                        } else playbackNotice = "Collaboration was not stopped: $refusal"
+                    }
+                    library = libraryStore.snapshot()
+                }
+            }
+            PlaylistActions.loadTracks = { playlist ->
+                if (playlist.tracks.isNotEmpty() || playlist.browseId == null) playlist.tracks
+                else repository.catalogPage(playlist.browseId, "Playlist").tracks
+            }
         }
         // Portrait dock: scrolling a page down shrinks the tab bar (Apple Music style).
         var compactDockCollapsed by remember { mutableStateOf(false) }
@@ -2355,7 +2733,7 @@ internal fun RecordLabsWindow(
         fun startRadio(track: Track) {
             if (currentTrack?.id != track.id) playTrack(track)
             scope.launch {
-                val radio = runCatching { repository.nextRadioQueue(track.id) }.getOrDefault(emptyList())
+                val radio = runCatching { repository.freshRadioQueue(track.id) }.getOrDefault(emptyList())
                 if (currentTrack?.id == track.id && radio.isNotEmpty()) {
                     playbackQueue = (listOf(track) + radio).distinctBy { it.id }
                     playbackQueueIndex = 0
@@ -2411,6 +2789,8 @@ internal fun RecordLabsWindow(
                 }
                 "seek" -> if (kotlin.math.abs(mediaPlayer.positionMs - targetPosition) > 750L) mediaPlayer.seekTo(targetPosition)
                 "queue_add" -> sync.track?.let { suggested ->
+                    // Already put in place when the host approved it (hostApproved): left there.
+                    if (playbackQueue.any { it.id == suggested.id }) return@let
                     // An approved suggestion: after the current song and the songs added before it.
                     val withoutDuplicate = playbackQueue.filterNot { it.id == suggested.id }
                     val activeId = currentTrack?.id
@@ -2451,6 +2831,21 @@ internal fun RecordLabsWindow(
             }
             onDispose { WindowsListenTogetherClient.hostAlreadyHas = null }
         }
+        // Host: an approved suggestion goes after the current song and the songs added
+        // before it (the host's queue is the room's), not at the end.
+        DisposableEffect(Unit) {
+            WindowsListenTogetherClient.hostApproved = { approved -> scope.launch { enqueueTrack(approved) } }
+            onDispose { WindowsListenTogetherClient.hostApproved = null }
+        }
+        // Host: listeners learn whether they may control playback (with the queue), when
+        // the setting changes and when someone joins.
+        val hostGuestControls = com.recordlabs.desktop.data.AppSettings.listenGuestControls.value
+        LaunchedEffect(listenTogetherIsHost, listenTogetherInRoom, hostGuestControls, listenTogetherUsers.size) {
+            if (!listenTogetherIsHost || !listenTogetherInRoom) return@LaunchedEffect
+            currentTrack?.let {
+                WindowsListenTogetherClient.broadcastPlayback("sync_queue", it, playbackPositionMs, queue = playbackQueue, queueTitle = "Record Labs queue")
+            }
+        }
         // The room's notices on this device's notice line (a suggestion for the host, the
         // host's answer for a listener), wherever the app is.
         LaunchedEffect(listenTogetherNotice?.sequence) {
@@ -2459,6 +2854,28 @@ internal fun RecordLabsWindow(
         LaunchedEffect(listenTogetherGuestCommand?.sequence) {
             val command = listenTogetherGuestCommand ?: return@LaunchedEffect
             if (!listenTogetherIsHost || !com.recordlabs.desktop.data.AppSettings.listenGuestControls.value) return@LaunchedEffect
+            // A listener with playback controls does what the host can.
+            command.track?.let { song ->
+                when (command.action) {
+                    "PLAY_NOW" -> playTrack(song)
+                    "QUEUE_NEXT" -> enqueueTrack(song)
+                }
+                return@LaunchedEffect
+            }
+            if (command.action.startsWith("QUEUE_MOVE:", ignoreCase = true)) {
+                val parts = command.action.split(':')
+                val trackId = parts.getOrNull(1).orEmpty()
+                val offset = parts.getOrNull(2)?.toIntOrNull()
+                if (trackId.isNotBlank() && offset != null) {
+                    val activeIndex = playbackQueue.indexOfFirst { it.id == currentTrack?.id }.coerceAtLeast(0)
+                    moveQueueItem(trackId, activeIndex + offset)
+                }
+                return@LaunchedEffect
+            }
+            if (command.action.startsWith("QUEUE_REMOVE:", ignoreCase = true)) {
+                command.action.substringAfter(':').takeIf(String::isNotBlank)?.let(::removeQueueItem)
+                return@LaunchedEffect
+            }
             // A song tapped in a listener's queue: its id keeps its letters as they are.
             if (command.action.startsWith("PLAY_TRACK:", ignoreCase = true)) {
                 val trackId = command.action.substringAfter(':')
@@ -2539,6 +2956,12 @@ internal fun RecordLabsWindow(
         fun openCatalogSearch(query: String) {
             submitSearch(query)
         }
+        fun submitHeaderSearch() {
+            if (LibrarySearch.filtering) {
+                landscapeSearchExpanded = false
+                librarySearchFocus.clearFocus()
+            } else submitSearch(searchQuery.value)
+        }
         fun openCatalogPage(rawTitle: String, kind: String, browseId: String? = null, searchQuery: String? = null, params: String? = null) {
             // An artist page is never named after play/view counts shown beside the name.
             val title = if (kind == "Artist") {
@@ -2549,6 +2972,12 @@ internal fun RecordLabsWindow(
             playerDestination = null
             profilePage = null
             catalogDestination = CatalogDestination(title, kind, browseId, searchQuery, params)
+        }
+        /** A playlist from the landscape sidebar: its page (the account's when its songs are kept there). */
+        fun openSidebarPlaylist(playlist: WindowsPlaylist) {
+            val id = playlist.browseId
+            if (id != null && playlist.tracks.isEmpty()) openCatalogPage(playlist.name, "Playlist", id)
+            else openLibrary(playlist.name)
         }
         openCatalogPageRef = ::openCatalogPage
         // A song's artist: opened through the song's own artist link, not a
@@ -2593,7 +3022,7 @@ internal fun RecordLabsWindow(
         val sharedDock = remember {
             androidx.compose.runtime.movableContentOf { place: DockPlace ->
                 CompactPlayerDock(
-                    track = place.track, isPlaying = place.isPlaying, isLoading = place.isLoading, notice = place.notice,
+                    track = place.track, isPlaying = place.isPlaying, isLoading = place.isLoading, notice = null,
                     onPlayPause = place.onPlayPause, onNext = place.onNext, onOpenPlayer = place.onOpenPlayer,
                     selected = place.selected, isProfileSelected = place.isProfileSelected, homeLoading = place.homeLoading,
                     collapsed = place.collapsed, onSelect = place.onSelect, onProfile = place.onProfile,
@@ -2633,10 +3062,27 @@ internal fun RecordLabsWindow(
         LaunchedEffect(currentTrack, isPlaying, playbackDurationMs) {
             FloatingLyricsState.currentTrack = currentTrack
             FloatingLyricsState.isPlaying = isPlaying
-            FloatingLyricsState.positionMs = playbackPositionMs
+            // Linux in the background the floating lyrics have their own, fresher position.
+            if (!MainWindowActivity.isLite) FloatingLyricsState.positionMs = playbackPositionMs
             FloatingLyricsState.durationMs = playbackDurationMs
             // The position follows on its own, without recomposing the window.
-            androidx.compose.runtime.snapshotFlow { playbackPositionMs }.collect { FloatingLyricsState.positionMs = it }
+            androidx.compose.runtime.snapshotFlow { playbackPositionMs }.collect {
+                MainWindowActivity.LiteClock.mainRawMs = it
+                // Linux in the background the floating lyrics are fed at their own line
+                // changes (see MainWindowActivity.LiteClock); a seek still goes straight on.
+                if (!MainWindowActivity.isLite || it == 0L || it < FloatingLyricsState.positionMs - 300L) {
+                    FloatingLyricsState.positionMs = it
+                }
+            }
+        }
+        // Fedora / Red Hat family only: minimized or behind the floating lyrics also counts
+        // as in the background (see MainWindowActivity.hiddenIsBackground).
+        if (MainWindowActivity.isRedHatFamily) {
+            val pauseVisualsInBackground by com.recordlabs.desktop.data.AppSettings.pauseVisualsInBackground
+            val floatingLyricsShowing = FloatingLyricsState.isEnabled && !FloatingLyricsState.isPipMinimized
+            LaunchedEffect(pauseVisualsInBackground, floatingLyricsShowing) {
+                MainWindowActivity.updateHiddenIsBackground(pauseVisualsInBackground, floatingLyricsShowing)
+            }
         }
         // Android: the home-screen widget (song, three lyric lines, controls).
         NowPlayingFeedEffect(currentTrack, isPlaying) { playbackPositionMs }
@@ -2653,7 +3099,16 @@ internal fun RecordLabsWindow(
         LaunchedEffect(isPlaying) { PlatformKeepAwake.setPlaying(isPlaying) }
         // Phones: the screen stays on while the player or lyrics page shows a playing song.
         LaunchedEffect(playerDestination != null) { PlatformKeepAwake.setPlayerPageOpen(playerDestination != null) }
-        LaunchedEffect(latestTogglePlayback, latestSkipTrack, latestSeekPlayback) {
+        // The keys were the three updated lambdas themselves: reading them here made each
+        // recomposition of the window (a new lambda written) recompose it again at the next
+        // frame, for ever: the whole window drawn at the screen's rate while a song played,
+        // in front or behind. The handlers below read the latest lambda when called, so they
+        // are set once. Linux only for now (Windows keeps its keys until it is tested there).
+        LaunchedEffect(
+            if (AppPlatform.isLinux) Unit else latestTogglePlayback,
+            if (AppPlatform.isLinux) Unit else latestSkipTrack,
+            if (AppPlatform.isLinux) Unit else latestSeekPlayback,
+        ) {
             FloatingLyricsState.onPlayPause = { latestTogglePlayback() }
             FloatingLyricsState.onPrevious = { latestSkipTrack(-1) }
             FloatingLyricsState.onNext = { latestSkipTrack(1) }
@@ -2844,9 +3299,14 @@ internal fun RecordLabsWindow(
             val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
             // iPhone: the app fills the screen under the status bar and home indicator (EdgeToEdge.kt).
             // iPhone: the app under its menus, dialogs and sheets, for their liquid glass.
-            val appBackdrop = if (AppPlatform.isIos) rememberGlassBackdrop(onDemand = true) else null
+            // (Android and the desktop: with Settings > Appearance > Liquid Glass Material.)
+            val appBackdrop = rememberGlassBackdrop(onDemand = true)
+            // Landscape header (search box and its buttons) in liquid glass: the page under it
+            // and, apart, the player page (one recording each; only read while the header shows).
+            val landscapeBaseBackdrop = rememberGlassBackdrop(onDemand = true)
+            val landscapePlayerBackdrop = rememberGlassBackdrop(onDemand = true)
             androidx.compose.runtime.CompositionLocalProvider(LocalOpenCatalog provides ::openCatalogPage, LocalOpenTrackAlbum provides ::openTrackAlbum, LocalOpenTrackArtist provides ::openTrackArtist, LocalEdgeInsets provides rememberEdgeInsets(), LocalAppBackdrop provides appBackdrop) {
-            BoxWithConstraints(Modifier.fillMaxSize().appSafeArea().menuAnchorTracker().pointerInput(Unit) {
+            BoxWithConstraints(Modifier.fillMaxSize().appSafeArea().onGloballyPositioned { SearchBoxBottom.appBottomPx = it.positionInWindow().y + it.size.height; SearchBoxBottom.appOrigin = it.positionInWindow() }.menuAnchorTracker().pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
                         val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -2872,8 +3332,8 @@ internal fun RecordLabsWindow(
                 }
             }) {
                 val compact = isCompactLayout(maxWidth, maxHeight)
-                // iPhone portrait: the pages as a stack (PageTransition.kt).
-                PageStack.enabled = compact && AppPlatform.isIos
+                // Portrait, every platform: the pages as a stack, as on the iPhone (PageTransition.kt).
+                PageStack.enabled = compact
                 if (PageStack.enabled) {
                     PageStack.scope = rememberCoroutineScope()
                     PageStack.onBack = { navigateBack() }
@@ -2890,7 +3350,8 @@ internal fun RecordLabsWindow(
                 // recorded so the panel can show it blurred (frosted glass).
                 val searchBackdropLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
                 SearchBackdrop.layer = searchBackdropLayer
-                SearchBackdrop.active = landscapeSearchExpanded
+                // (Not with the liquid glass panel, which reads the app's own recording.)
+                SearchBackdrop.active = landscapeSearchExpanded && appBackdrop == null
                 androidx.compose.foundation.layout.Box(
                     Modifier.fillMaxSize()
                         .glassBackdropSource(appBackdrop)
@@ -2905,8 +3366,8 @@ internal fun RecordLabsWindow(
 
                     // BASE LAYER
 
-                    if (compact && AppPlatform.isIos) {
-                    // iPhone portrait: the pages as a stack, as in Apple Music (PageTransition.kt):
+                    if (compact) {
+                    // Portrait (every platform): the pages as a stack, as in Apple Music (PageTransition.kt):
                     // the page shown and the page Back goes to are both alive, one dock over them.
                     val currentKey = stackKeyOf(section, profilePage, catalogDestination, libraryTarget.value)
                     val backKey = stackBackTarget()?.takeIf { it != currentKey }
@@ -2948,7 +3409,7 @@ internal fun RecordLabsWindow(
                         val kept = navigationHistory.map { stackKeyOf(it.section, it.profilePage, it.catalogDestination, it.libraryTarget) }.toSet() +
                             stackOrder.map { it.first }
                         stackSavedKeys.filter { it !in kept }.forEach {
-                            stackHolder.removeState(it)
+                            stackHolder.removeState(it.toString())
                             stackSavedKeys.remove(it)
                         }
                         stackSavedKeys += stackOrder.map { it.first }
@@ -2984,7 +3445,7 @@ internal fun RecordLabsWindow(
                             }
                         } else if (profile != null) {
                             Box(Modifier.fillMaxSize().background(Background).pageEdgePadding(compact = true)) {
-                                Box(Modifier.fillMaxSize().nestedScroll(compactDockScroll).progressiveHeaderBlur(compact = false, footerHeight = CompactBottomBarHeight + 92.dp, headerHeight = 0.dp)) {
+                                Box(Modifier.fillMaxSize().nestedScroll(compactDockScroll).progressiveHeaderBlur(compact = false, footerHeight = if (liquidGlassOn) 0.dp else CompactBottomBarHeight + 92.dp, headerHeight = 0.dp)) {
                                     androidx.compose.runtime.CompositionLocalProvider(LocalBottomBarInset provides CompactBottomBarHeight + LocalEdgeInsets.current.bottom) {
                                         ProfilePageContent(
                                             profile,
@@ -3029,14 +3490,14 @@ internal fun RecordLabsWindow(
                             Box(Modifier.fillMaxSize().background(Background).pageEdgePadding(compact = true, underStatusBar = true)) {
                                 compactScrollDepth[1] = with(LocalDensity.current) { (72.dp + LocalEdgeInsets.current.top).toPx() }
                                 val compactHeaderHide = androidx.compose.animation.core.animateFloatAsState(
-                                    if (compactDockCollapsed && compactPastHeader && !searchBoxFocused && !landscapeSearchExpanded) 1f else 0f,
+                                    if (compactDockCollapsed && compactPastHeader && !searchBoxFocused && !landscapeSearchExpanded && !LibraryHeader.onSubPage) 1f else 0f,
                                     androidx.compose.animation.core.tween(320, easing = androidx.compose.animation.core.FastOutSlowInEasing),
                                     label = "compact-header-hide",
                                 )
                                 val pageBackdrop = rememberGlassBackdrop()
-                                Box(Modifier.fillMaxSize().nestedScroll(compactDockScroll).progressiveHeaderBlur(compact = false, footerHeight = CompactBottomBarHeight + 92.dp, headerHide = { compactHeaderHide.value }).glassBackdropSource(pageBackdrop)) {
+                                Box(Modifier.fillMaxSize().nestedScroll(compactDockScroll).progressiveHeaderBlur(compact = false, footerHeight = if (liquidGlassOn) 0.dp else CompactBottomBarHeight + 92.dp, headerHide = { compactHeaderHide.value }).glassBackdropSource(pageBackdrop)) {
                                     androidx.compose.runtime.CompositionLocalProvider(LocalBottomBarInset provides CompactBottomBarHeight + LocalEdgeInsets.current.bottom) {
-                                        MainContent(pageSection, compact = true, homeListState = homeListState, repository = repository, homeFeed = homeFeed, homeLoading = homeLoading, homeError = homeError, searchHistory = searchHistory, searchQuery = searchQuery, searchFilter = searchFilter, searchResults = searchResults, searchSubmitGeneration = searchSubmitGeneration, libraryTarget = pageTarget, onLibraryNavigate = ::openLibrary, onLibraryBack = ::navigateBack, library = library, onCreatePlaylist = { name -> libraryStore.createPlaylist(name).also { if (it) library = libraryStore.snapshot() } }, onTrack = ::playTrack, onSearchTrack = ::playSearchTrack, onTrackMore = { trackMenuTarget = it }, onPlayNext = ::enqueueTrack, onOpenCatalog = ::openCatalogPage, onHomeItem = ::playHomeItem, onListenTogether = ::openListenTogether, onHomeRefresh = {
+                                        MainContent(pageSection, compact = true, homeListState = homeListState, repository = repository, homeFeed = homeFeed, homeLoading = homeLoading, homeError = homeError, searchHistory = searchHistory, searchQuery = searchQuery, searchFilter = searchFilter, searchResults = searchResults, searchSubmitGeneration = searchSubmitGeneration, libraryTarget = pageTarget, onLibraryNavigate = ::openLibrary, onLibraryBack = ::navigateBack, library = library, onCreatePlaylist = { name -> libraryStore.createPlaylist(name).also { if (it) { library = libraryStore.snapshot(); syncPlaylistCreated(name.trim()) } } }, onTrack = ::playTrack, onSearchTrack = ::playSearchTrack, onTrackMore = { trackMenuTarget = it }, onPlayNext = ::enqueueTrack, onOpenCatalog = ::openCatalogPage, onHomeItem = ::playHomeItem, onListenTogether = ::openListenTogether, onHomeRefresh = {
                                             scope.launch { performHomeLoad(null, true) }
                                         }, onHomeChip = { chip ->
                                             scope.launch { performHomeLoad(chip?.params, true) }
@@ -3049,7 +3510,7 @@ internal fun RecordLabsWindow(
                                     query = searchQuery.value,
                                     onQueryChange = { value -> searchQuery.value = value; landscapeSearchExpanded = true },
                                     onFocus = { focused -> searchBoxFocused = focused; if (focused) landscapeSearchExpanded = true },
-                                    onSubmit = { submitSearch(searchQuery.value) },
+                                    onSubmit = { submitHeaderSearch() },
                                     onSearchBounds = { left, width -> landscapeSearchLeftPx = left; landscapeSearchWidthPx = width },
                                     modifier = Modifier.align(Alignment.TopCenter),
                                     hideFraction = { compactHeaderHide.value },
@@ -3065,7 +3526,8 @@ internal fun RecordLabsWindow(
                             for ((key, role) in stackOrder) {
                                 androidx.compose.runtime.key(key) {
                                     Box(Modifier.fillMaxSize().pageStackPage(key, role)) {
-                                        stackHolder.SaveableStateProvider(key) { stackPage(key, role == PageStack.Role.Top) }
+                                        // A text key: Android only saves keys a Bundle can hold (the page key itself crashed it).
+                                        stackHolder.SaveableStateProvider(key.toString()) { stackPage(key, role == PageStack.Role.Top) }
                                     }
                                 }
                             }
@@ -3073,7 +3535,7 @@ internal fun RecordLabsWindow(
                         val onProfilePage = profilePage != null && catalogDestination == null
                         CompactBottomBar(Modifier.align(Alignment.BottomCenter), stackBackdrop) {
                             sharedDock(DockPlace(
-                                track = currentTrack, isPlaying = isPlaying, isLoading = playbackLoading, notice = playbackNotice,
+                                track = currentTrack, isPlaying = isPlaying, isLoading = playbackLoading, notice = null,
                                 onPlayPause = ::togglePlayback, onNext = { skipTrack(1) },
                                 onOpenPlayer = { pushNavigation(); originSection = section; playerDestination = lastPlayerDestination },
                                 selected = if (onProfilePage) null else section,
@@ -3094,12 +3556,13 @@ internal fun RecordLabsWindow(
                         if (!compact) { Spacer(Modifier.width(76.dp)) }
                         // iPhone: the page is recorded for the navigation's liquid glass.
                         val catalogBackdrop = rememberGlassBackdrop()
-                        Box(Modifier.weight(1f).fillMaxHeight().progressiveHeaderBlur(compact = compact)) {
+                        Box(Modifier.weight(1f).fillMaxHeight().progressiveHeaderBlur(compact = compact, headerHeight = if (liquidGlassOn) 0.dp else 72.dp).pageEnterTransition(stackKeyOf(section, profilePage, catalogDestination, libraryTarget.value))) {
                             Box(
                                 Modifier.fillMaxSize()
                                     // Portrait: scrolling the page shrinks the dock, as on the other pages.
                                     .then(if (compact) Modifier.nestedScroll(compactDockScroll) else Modifier)
-                                    .glassBackdropSource(catalogBackdrop),
+                                    // Landscape: the header's and mini player's liquid glass read this page.
+                                    .glassBackdropSource(if (compact) catalogBackdrop else landscapeBaseBackdrop),
                             ) {
                             CatalogPage(
                                 compact = compact,
@@ -3125,7 +3588,7 @@ internal fun RecordLabsWindow(
                                 // Portrait: the same dock as the other portrait pages.
                                 CompactBottomBar(Modifier.align(Alignment.BottomCenter), catalogBackdrop) {
                                     sharedDock(DockPlace(
-                                        track = currentTrack, isPlaying = isPlaying, isLoading = playbackLoading, notice = playbackNotice,
+                                        track = currentTrack, isPlaying = isPlaying, isLoading = playbackLoading, notice = null,
                                         onPlayPause = ::togglePlayback, onNext = { skipTrack(1) },
                                         onOpenPlayer = { pushNavigation(); originSection = section; playerDestination = lastPlayerDestination },
                                         selected = section, isProfileSelected = false, homeLoading = homeLoading,
@@ -3133,9 +3596,9 @@ internal fun RecordLabsWindow(
                                         onListenTogether = ::openListenTogether, onExpand = { compactDockCollapsed = false },
                                     ))
                                 }
-                            } else Box(Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(horizontal = 18.dp, vertical = 10.dp)) {
+                            } else Box(Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(horizontal = 18.dp).padding(top = 10.dp, bottom = 10.dp + if (AppPlatform.isAndroid) LocalEdgeInsets.current.bottom else 0.dp)) {
                                 PlaybackPositionScope(playbackPositionState) { positionMs ->
-                                    MiniPlayer(currentTrack, isPlaying, playbackLoading, positionMs, playbackDurationMs, playbackNotice, ::togglePlayback, { skipTrack(-1) }, { skipTrack(1) }, { showConnectDevices = true }, globalQueueVisible, { globalQueueVisible = !globalQueueVisible }, showQueueButton = true) {
+                                    MiniPlayer(currentTrack, isPlaying, playbackLoading, positionMs, playbackDurationMs, playbackNotice, ::togglePlayback, { skipTrack(-1) }, { skipTrack(1) }, { showConnectDevices = true }, globalQueueVisible, { globalQueueVisible = !globalQueueVisible }, showQueueButton = true, glassBackdrop = landscapeBaseBackdrop) {
                                         pushNavigation()
                                         originSection = section
                                         playerDestination = lastPlayerDestination
@@ -3170,7 +3633,7 @@ internal fun RecordLabsWindow(
                                             // so moving between pages and the player animates one header.
                         if (!compact) {
                             if (playerDestination == null) {
-                                WideNavigation(selected = section, isProfileSelected = false, onProfile = {}, libraryTarget = libraryTarget.value, onLibraryTarget = ::openLibrary, onListenTogether = {}, onSelect = { if (it != AppSection.Library) performNavSelect(it) })
+                                WideNavigation(selected = section, isProfileSelected = false, onProfile = {}, libraryTarget = libraryTarget.value, onLibraryTarget = ::openLibrary, onListenTogether = {}, playlists = library.playlists, onOpenPlaylist = ::openSidebarPlaylist, onSelect = { if (it != AppSection.Library) performNavSelect(it) })
                             }
                         }
 }
@@ -3212,17 +3675,17 @@ internal fun RecordLabsWindow(
                         Scaffold(
                             backgroundColor = Background,
                             // iPhone: the status bar and home indicator are left to LocalEdgeInsets.
-                            contentWindowInsets = if (AppPlatform.isIos) WindowInsets(0, 0, 0, 0) else androidx.compose.material.ScaffoldDefaults.contentWindowInsets,
+                            contentWindowInsets = if (AppPlatform.isPhone) WindowInsets(0, 0, 0, 0) else androidx.compose.material.ScaffoldDefaults.contentWindowInsets,
                         ) { padding ->
                             Box(Modifier.fillMaxSize().padding(padding).pageEdgePadding(compact = true)) {
                                 // iPhone: the page is recorded for the navigation's liquid glass.
                                 val profileBackdrop = rememberGlassBackdrop()
-                                Box(Modifier.fillMaxSize().nestedScroll(compactDockScroll).progressiveHeaderBlur(compact = false, footerHeight = CompactBottomBarHeight + 92.dp, headerHeight = 0.dp).glassBackdropSource(profileBackdrop)) {
+                                Box(Modifier.fillMaxSize().nestedScroll(compactDockScroll).progressiveHeaderBlur(compact = false, footerHeight = if (liquidGlassOn) 0.dp else CompactBottomBarHeight + 92.dp, headerHeight = 0.dp).glassBackdropSource(profileBackdrop)) {
                                     androidx.compose.runtime.CompositionLocalProvider(LocalBottomBarInset provides CompactBottomBarHeight + LocalEdgeInsets.current.bottom) { profileContent() }
                                 }
                                 CompactBottomBar(Modifier.align(Alignment.BottomCenter), profileBackdrop) {
                                     sharedDock(DockPlace(
-                                        track = currentTrack, isPlaying = isPlaying, isLoading = playbackLoading, notice = playbackNotice,
+                                        track = currentTrack, isPlaying = isPlaying, isLoading = playbackLoading, notice = null,
                                         onPlayPause = ::togglePlayback, onNext = { skipTrack(1) },
                                         onOpenPlayer = { pushNavigation(); originSection = section; playerDestination = lastPlayerDestination },
                                         selected = null, isProfileSelected = profilePage != ProfilePage.ListenTogether, homeLoading = homeLoading,
@@ -3245,13 +3708,14 @@ internal fun RecordLabsWindow(
                                 onHome = performHomeAction,
 homeLoading = homeLoading,
                                 onQueryChange = { value -> searchQuery.value = value; landscapeSearchExpanded = true },
-                                onSubmit = { submitSearch(searchQuery.value) },
+                                onSubmit = { submitHeaderSearch() },
                                 onSearchFocusChange = { focused -> searchBoxFocused = focused; if (focused) landscapeSearchExpanded = true },
                                 onSearchBounds = { left, width -> landscapeSearchLeftPx = left; landscapeSearchWidthPx = width },
                                 onListenTogether = ::openListenTogether,
                                 onFullscreen = onToggleFullscreen,
                                 onProfile = { if (profilePage != ProfilePage.Home) { pushNavigation(); profilePage = ProfilePage.Home } },
                                 startPadding = if (playerDestination == null) 76.dp else 0.dp, queueWidth = if (playerDestination != null && fullPlayerQueueVisible) QueuePanel.width else 0.dp, endInset = if (playerDestination == null && globalQueueVisible) QueuePanel.width else 0.dp, showLyricsTranslation = false,
+                                    glassBackdrop = if (playerDestination != null) landscapePlayerBackdrop else landscapeBaseBackdrop,
                             )
     }
 } else {
@@ -3270,12 +3734,13 @@ homeLoading = homeLoading,
                                 listenTogetherSelected = profilePage == ProfilePage.ListenTogether,
                                 onListenTogether = ::openListenTogether,
                                 libraryTarget = libraryTarget.value,
+                                playlists = library.playlists, onOpenPlaylist = ::openSidebarPlaylist,
                                 onLibraryTarget = ::openLibrary, onSelect = { if (it != AppSection.Library) performNavSelect(it) })
                             Box(Modifier.weight(1f).fillMaxSize()) {
-                                profileContent()
-                                Box(Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(horizontal = 18.dp, vertical = 10.dp)) {
+                                Box(Modifier.fillMaxSize().glassBackdropSource(landscapeBaseBackdrop).pageEnterTransition(stackKeyOf(section, profilePage, catalogDestination, libraryTarget.value))) { profileContent() }
+                                Box(Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(horizontal = 18.dp).padding(top = 10.dp, bottom = 10.dp + if (AppPlatform.isAndroid) LocalEdgeInsets.current.bottom else 0.dp)) {
                                     PlaybackPositionScope(playbackPositionState) { positionMs ->
-                                        MiniPlayer(currentTrack, isPlaying, playbackLoading, positionMs, playbackDurationMs, playbackNotice, ::togglePlayback, { skipTrack(-1) }, { skipTrack(1) }, { showConnectDevices = true }, globalQueueVisible, { globalQueueVisible = !globalQueueVisible }) {
+                                        MiniPlayer(currentTrack, isPlaying, playbackLoading, positionMs, playbackDurationMs, playbackNotice, ::togglePlayback, { skipTrack(-1) }, { skipTrack(1) }, { showConnectDevices = true }, globalQueueVisible, { globalQueueVisible = !globalQueueVisible }, glassBackdrop = landscapeBaseBackdrop) {
                                             pushNavigation()
                                             originSection = section
                                             playerDestination = lastPlayerDestination
@@ -3316,7 +3781,7 @@ homeLoading = homeLoading,
                         backgroundColor = Background,
                         // iPhone: the status bar and home indicator are left to LocalEdgeInsets
                         // (the navigation used to sit a home indicator's height too high).
-                        contentWindowInsets = if (AppPlatform.isIos) WindowInsets(0, 0, 0, 0) else WindowInsets.navigationBars,
+                        contentWindowInsets = if (AppPlatform.isPhone) WindowInsets(0, 0, 0, 0) else WindowInsets.navigationBars,
                     ) { padding ->
                         Row(Modifier.fillMaxSize().padding(padding).pageEdgePadding(compact = true, underStatusBar = true)) {
                         Box(Modifier.weight(1f).fillMaxHeight()) {
@@ -3324,15 +3789,15 @@ homeLoading = homeLoading,
                         // and comes back on scrolling up; it stays while it is being used.
                         compactScrollDepth[1] = with(LocalDensity.current) { (72.dp + LocalEdgeInsets.current.top).toPx() }
                         val compactHeaderHide = androidx.compose.animation.core.animateFloatAsState(
-                            if (compactDockCollapsed && (compactPastHeader || !AppPlatform.isIos) && !searchBoxFocused && !landscapeSearchExpanded) 1f else 0f,
+                            if (compactDockCollapsed && (compactPastHeader || !AppPlatform.isIos) && !searchBoxFocused && !landscapeSearchExpanded && !LibraryHeader.onSubPage) 1f else 0f,
                             androidx.compose.animation.core.tween(320, easing = androidx.compose.animation.core.FastOutSlowInEasing),
                             label = "compact-header-hide",
                         )
                         // iPhone: the page is recorded for the navigation's liquid glass.
                         val pageBackdrop = rememberGlassBackdrop()
-                        Box(Modifier.fillMaxSize().nestedScroll(compactDockScroll).progressiveHeaderBlur(compact = false, footerHeight = CompactBottomBarHeight + 92.dp, headerHide = { compactHeaderHide.value }).glassBackdropSource(pageBackdrop)) {
+                        Box(Modifier.fillMaxSize().nestedScroll(compactDockScroll).progressiveHeaderBlur(compact = false, footerHeight = if (liquidGlassOn) 0.dp else CompactBottomBarHeight + 92.dp, headerHide = { compactHeaderHide.value }).glassBackdropSource(pageBackdrop)) {
                             androidx.compose.runtime.CompositionLocalProvider(LocalBottomBarInset provides CompactBottomBarHeight + LocalEdgeInsets.current.bottom) {
-                            MainContent(section, compact = true, homeListState = homeListState, repository = repository, homeFeed = homeFeed, homeLoading = homeLoading, homeError = homeError, searchHistory = searchHistory, searchQuery = searchQuery, searchFilter = searchFilter, searchResults = searchResults, searchSubmitGeneration = searchSubmitGeneration, libraryTarget = libraryTarget, onLibraryNavigate = ::openLibrary, onLibraryBack = ::navigateBack, library = library, onCreatePlaylist = { name -> libraryStore.createPlaylist(name).also { if (it) library = libraryStore.snapshot() } }, onTrack = ::playTrack, onSearchTrack = ::playSearchTrack, onTrackMore = { trackMenuTarget = it }, onPlayNext = ::enqueueTrack, onOpenCatalog = ::openCatalogPage, onHomeItem = ::playHomeItem, onListenTogether = ::openListenTogether, onHomeRefresh = {
+                            MainContent(section, compact = true, homeListState = homeListState, repository = repository, homeFeed = homeFeed, homeLoading = homeLoading, homeError = homeError, searchHistory = searchHistory, searchQuery = searchQuery, searchFilter = searchFilter, searchResults = searchResults, searchSubmitGeneration = searchSubmitGeneration, libraryTarget = libraryTarget, onLibraryNavigate = ::openLibrary, onLibraryBack = ::navigateBack, library = library, onCreatePlaylist = { name -> libraryStore.createPlaylist(name).also { if (it) { library = libraryStore.snapshot(); syncPlaylistCreated(name.trim()) } } }, onTrack = ::playTrack, onSearchTrack = ::playSearchTrack, onTrackMore = { trackMenuTarget = it }, onPlayNext = ::enqueueTrack, onOpenCatalog = ::openCatalogPage, onHomeItem = ::playHomeItem, onListenTogether = ::openListenTogether, onHomeRefresh = {
                                 scope.launch {
                                     performHomeLoad(null, true)
                                 }
@@ -3351,7 +3816,7 @@ homeLoading = homeLoading,
                             // Like the wide header: the suggestions panel opens over the page.
                             onQueryChange = { value -> searchQuery.value = value; landscapeSearchExpanded = true },
                             onFocus = { focused -> searchBoxFocused = focused; if (focused) landscapeSearchExpanded = true },
-                            onSubmit = { submitSearch(searchQuery.value) },
+                            onSubmit = { submitHeaderSearch() },
                             onSearchBounds = { left, width -> landscapeSearchLeftPx = left; landscapeSearchWidthPx = width },
                             modifier = Modifier.align(Alignment.TopCenter),
                             hideFraction = { compactHeaderHide.value },
@@ -3359,7 +3824,7 @@ homeLoading = homeLoading,
                         )
                         CompactBottomBar(Modifier.align(Alignment.BottomCenter), pageBackdrop) {
                                     sharedDock(DockPlace(
-                                        track = currentTrack, isPlaying = isPlaying, isLoading = playbackLoading, notice = playbackNotice,
+                                        track = currentTrack, isPlaying = isPlaying, isLoading = playbackLoading, notice = null,
                                         onPlayPause = ::togglePlayback, onNext = { skipTrack(1) },
                                         onOpenPlayer = { pushNavigation(); originSection = section; playerDestination = lastPlayerDestination },
                                         selected = section, isProfileSelected = false, homeLoading = homeLoading,
@@ -3399,8 +3864,9 @@ homeLoading = homeLoading,
                     Box(Modifier.fillMaxSize().hiddenUnderOpenSheet().pageEdgePadding(compact = false)) {
                         Row(Modifier.fillMaxSize()) {
                         Spacer(Modifier.width(76.dp))
-                        Box(Modifier.weight(1f).fillMaxHeight().progressiveHeaderBlur(compact = false)) {
-                            MainContent(section, compact = false, homeListState = homeListState, repository = repository, homeFeed = homeFeed, homeLoading = homeLoading, homeError = homeError, searchHistory = searchHistory, searchQuery = searchQuery, searchFilter = searchFilter, searchResults = searchResults, searchSubmitGeneration = searchSubmitGeneration, libraryTarget = libraryTarget, onLibraryNavigate = ::openLibrary, onLibraryBack = ::navigateBack, library = library, onCreatePlaylist = { name -> libraryStore.createPlaylist(name).also { if (it) library = libraryStore.snapshot() } }, onTrack = ::playTrack, onSearchTrack = ::playSearchTrack, onTrackMore = { trackMenuTarget = it }, onPlayNext = ::enqueueTrack, onOpenCatalog = ::openCatalogPage, onHomeItem = ::playHomeItem, onListenTogether = ::openListenTogether, onHomeRefresh = {
+                        Box(Modifier.weight(1f).fillMaxHeight().progressiveHeaderBlur(compact = false, headerHeight = if (liquidGlassOn) 0.dp else 72.dp)) {
+                            Box(Modifier.fillMaxSize().glassBackdropSource(landscapeBaseBackdrop).pageEnterTransition(stackKeyOf(section, profilePage, catalogDestination, libraryTarget.value))) {
+                            MainContent(section, compact = false, homeListState = homeListState, repository = repository, homeFeed = homeFeed, homeLoading = homeLoading, homeError = homeError, searchHistory = searchHistory, searchQuery = searchQuery, searchFilter = searchFilter, searchResults = searchResults, searchSubmitGeneration = searchSubmitGeneration, libraryTarget = libraryTarget, onLibraryNavigate = ::openLibrary, onLibraryBack = ::navigateBack, library = library, onCreatePlaylist = { name -> libraryStore.createPlaylist(name).also { if (it) { library = libraryStore.snapshot(); syncPlaylistCreated(name.trim()) } } }, onTrack = ::playTrack, onSearchTrack = ::playSearchTrack, onTrackMore = { trackMenuTarget = it }, onPlayNext = ::enqueueTrack, onOpenCatalog = ::openCatalogPage, onHomeItem = ::playHomeItem, onListenTogether = ::openListenTogether, onHomeRefresh = {
                                 scope.launch {
                                     performHomeLoad(null, true)
                                 }
@@ -3409,9 +3875,10 @@ homeLoading = homeLoading,
                                     performHomeLoad(chip?.params, true)
                                 }
                             })
-                            Box(Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(horizontal = 18.dp, vertical = 10.dp)) {
+                            }
+                            Box(Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(horizontal = 18.dp).padding(top = 10.dp, bottom = 10.dp + if (AppPlatform.isAndroid) LocalEdgeInsets.current.bottom else 0.dp)) {
                                 PlaybackPositionScope(playbackPositionState) { positionMs ->
-                                    MiniPlayer(currentTrack, isPlaying, playbackLoading, positionMs, playbackDurationMs, playbackNotice, ::togglePlayback, { skipTrack(-1) }, { skipTrack(1) }, { showConnectDevices = true }, globalQueueVisible, { globalQueueVisible = !globalQueueVisible }) {
+                                    MiniPlayer(currentTrack, isPlaying, playbackLoading, positionMs, playbackDurationMs, playbackNotice, ::togglePlayback, { skipTrack(-1) }, { skipTrack(1) }, { showConnectDevices = true }, globalQueueVisible, { globalQueueVisible = !globalQueueVisible }, glassBackdrop = landscapeBaseBackdrop) {
                                         pushNavigation()
                                         originSection = section
                                         playerDestination = lastPlayerDestination
@@ -3525,7 +3992,7 @@ homeLoading = homeLoading,
 
                             label = "player-page-transition",
 
-                            modifier = Modifier.fillMaxSize().sheetCardContent(),
+                            modifier = Modifier.fillMaxSize().sheetCardContent().glassBackdropSource(if (compact) null else landscapePlayerBackdrop),
 
                         ) { destination ->
                             // Accent icons stay readable over the moving background.
@@ -3586,7 +4053,8 @@ homeLoading = homeLoading,
                             },
                             playlists = library.playlists,
                             onAddToPlaylist = { playlist ->
-                                libraryStore.addToPlaylist(playlist, currentTrack!!)
+                                val added = currentTrack!!
+                                if (libraryStore.addToPlaylist(playlist, added)) syncTrackAddedToPlaylist(playlist, added)
                                 library = libraryStore.snapshot()
                             },
                             onViewArtist = { openTrackArtist(currentTrack!!, currentTrack!!.artist) },
@@ -3688,7 +4156,8 @@ homeLoading = homeLoading,
                             onToggleFullscreen = onToggleFullscreen,
                             playlists = library.playlists,
                             onAddToPlaylist = { playlist ->
-                                libraryStore.addToPlaylist(playlist, currentTrack!!)
+                                val added = currentTrack!!
+                                if (libraryStore.addToPlaylist(playlist, added)) syncTrackAddedToPlaylist(playlist, added)
                                 library = libraryStore.snapshot()
                             },
                             onViewArtist = { openTrackArtist(currentTrack!!, currentTrack!!.artist) },
@@ -3728,6 +4197,8 @@ homeLoading = homeLoading,
                 }
                 // Portrait: the artwork (and title, artist) flying between the sheet and the mini player.
                 if (compact) SheetFlightOverlay(currentTrack, isPlaying)
+                // Landscape player pages with Liquid Glass Material: their corner buttons.
+                if (!compact && playerDestination != null) PlayerCornersOverlay(landscapePlayerBackdrop, SearchBoxBottom.appOrigin)
                 // Android: a new release on GitHub (Update / Not now / Always ignore), over the
                 // pages (not over the open player).
                 if (playerDestination == null) PlatformUpdateBanner(Modifier.align(Alignment.TopCenter).padding(top = if (compact) 76.dp else 64.dp))
@@ -3765,7 +4236,7 @@ homeLoading = homeLoading,
                                     onHome = performHomeAction,
 homeLoading = homeLoading,
                                     onQueryChange = { value -> searchQuery.value = value; landscapeSearchExpanded = true },
-                                    onSubmit = { submitSearch(searchQuery.value) },
+                                    onSubmit = { submitHeaderSearch() },
                                     onSearchFocusChange = { focused -> searchBoxFocused = focused; if (focused) landscapeSearchExpanded = true },
                                     onSearchBounds = { left, width -> landscapeSearchLeftPx = left; landscapeSearchWidthPx = width },
                                     onListenTogether = ::openListenTogether,
@@ -3776,10 +4247,11 @@ homeLoading = homeLoading,
                                         }
                                     },
                                     startPadding = if (playerDestination == null) 76.dp else 0.dp, queueWidth = if (playerDestination != null && fullPlayerQueueVisible) QueuePanel.width else 0.dp, endInset = if (playerDestination == null && globalQueueVisible) QueuePanel.width else 0.dp, showLyricsTranslation = false,
+                                    glassBackdrop = if (playerDestination != null) landscapePlayerBackdrop else landscapeBaseBackdrop,
                                 )
                             }
                             if (playerDestination == null) {
-                                WideNavigation(selected = section, isProfileSelected = false, onProfile = {}, libraryTarget = libraryTarget.value, onLibraryTarget = ::openLibrary, onListenTogether = {}, onSelect = { if (it != AppSection.Library) performNavSelect(it) })
+                                WideNavigation(selected = section, isProfileSelected = false, onProfile = {}, libraryTarget = libraryTarget.value, onLibraryTarget = ::openLibrary, onListenTogether = {}, playlists = library.playlists, onOpenPlaylist = ::openSidebarPlaylist, onSelect = { if (it != AppSection.Library) performNavSelect(it) })
                             }
                         }
                         androidx.compose.animation.AnimatedVisibility(
@@ -3822,6 +4294,9 @@ homeLoading = homeLoading,
                         repository = repository,
                         query = searchQuery.value,
                         history = searchHistory,
+                        libraryPage = LibrarySearch.page,
+                        inLibrary = LibrarySearch.inLibrary,
+                        onScope = { LibrarySearch.choose(it) },
                         widthPx = landscapeSearchWidthPx,
                         leftPx = landscapeSearchLeftPx,
                         onSearch = { suggestion ->
@@ -3833,6 +4308,67 @@ homeLoading = homeLoading,
                         onCatalog = { item, kind -> landscapeSearchExpanded = false; openCatalogPage(item.title, kind, item.browseId) },
                         onRemoveHistory = { searchHistory.remove(it); com.recordlabs.desktop.data.SearchHistoryStore.save(searchHistory) },
                         onDismiss = { landscapeSearchExpanded = false },
+                        // Player and lyrics pages: the header (with the search box) slides down
+                        // as the panel opens; the panel comes down with it.
+                        followHeader = playerDestination != null,
+                    )
+                }
+                // Messages (errors, "Link copied", playback moving to another device) as a small
+                // bubble low in the middle of the app for a moment, as most Android apps do;
+                // they took the artist's place in the mini player.
+                AppToast(
+                    message = playbackNotice,
+                    bottomPadding = (if (compact) 168.dp else 118.dp) + LocalEdgeInsets.current.bottom,
+                    onDone = { shown -> if (playbackNotice == shown) playbackNotice = null },
+                )
+                // Music Recognition History: the store's list, and what its rows do.
+                SideEffect {
+                    RecognitionHistory.entries = library.recognitions
+                    RecognitionHistory.add = { song, track ->
+                        val now = currentTimeMillis()
+                        libraryStore.addRecognition(
+                            com.recordlabs.desktop.data.RecognitionEntry(
+                                id = "$now-${song.title.hashCode()}",
+                                title = song.title,
+                                artist = song.artist,
+                                album = song.album,
+                                artworkUrl = song.artworkUrl,
+                                recognizedAtMs = now,
+                                track = track,
+                            ),
+                        )
+                        library = libraryStore.snapshot()
+                    }
+                    RecognitionHistory.play = { track -> playSearchTrack(track) }
+                    RecognitionHistory.search = { text -> submitSearch(text) }
+                    RecognitionHistory.remove = { id -> libraryStore.removeRecognition(id); library = libraryStore.snapshot() }
+                    RecognitionHistory.clear = { libraryStore.clearRecognitions(); library = libraryStore.snapshot() }
+                }
+                // Recognize song (the search box's button): the microphone is asked for first.
+                val askMicrophone = rememberMicrophonePermission { allowed ->
+                    if (allowed) SongRecognition.open = true
+                    else playbackNotice = "Record Labs may not use the microphone: allow it in the system settings to recognize songs"
+                }
+                LaunchedEffect(SongRecognition.requested) {
+                    if (SongRecognition.requested) {
+                        SongRecognition.requested = false
+                        askMicrophone()
+                    }
+                }
+                if (SongRecognition.open) {
+                    SongRecognitionDialog(
+                        repository = repository,
+                        onDismiss = { SongRecognition.open = false },
+                        onPlay = { track -> playSearchTrack(track) },
+                        onSearch = { text -> submitSearch(text) },
+                    )
+                }
+                if (showPlaylistMigration) {
+                    PlaylistMigrationDialog(
+                        repository = repository,
+                        playlists = library.playlists.filterNot { it.isLikedMusic() },
+                        onDismiss = { showPlaylistMigration = false },
+                        onOpenPlaylist = { name -> openLibrary(LIBRARY_PLAYLIST_PREFIX + name) },
                     )
                 }
                 // Opens smoothly: the backdrop fades in while the card rises and grows into
@@ -3855,7 +4391,7 @@ homeLoading = homeLoading,
                                 // the other device takes over), so the music neither stops
                                 // early nor plays twice.
                                 if (deviceId == WindowsRecordLabsConnect.localDeviceId) {
-                                    playbackNotice = if (WindowsRecordLabsConnect.hasRemotePlaybackDevice()) "Moving playback to this PC…" else "Playing on this PC"
+                                    playbackNotice = if (WindowsRecordLabsConnect.hasRemotePlaybackDevice()) "Moving playback to this device…" else "Playing on this device"
                                 } else {
                                     playbackNotice = "Moving playback to selected device…"
                                 }
@@ -3873,14 +4409,17 @@ homeLoading = homeLoading,
                         onPlayNext = { enqueueTrack(menuTrack); trackMenuTarget = null },
                         playlists = library.playlists,
                         onAddToPlaylist = { playlistName ->
-                            libraryStore.addToPlaylist(playlistName, menuTrack); library = libraryStore.snapshot()
+                            if (libraryStore.addToPlaylist(playlistName, menuTrack)) syncTrackAddedToPlaylist(playlistName, menuTrack)
+                            library = libraryStore.snapshot()
                             trackMenuTarget = null
                         },
                         onStartRadio = { startRadio(menuTrack); trackMenuTarget = null },
                         onShare = { copyTrackLink(menuTrack); trackMenuTarget = null },
                         onAddToLibrary = {
                             libraryStore.toggleLiked(menuTrack); library = libraryStore.snapshot(); trackMenuTarget = null
+                            playbackNotice = if (library.liked.any { it.id == menuTrack.id }) "Added to Liked" else "Removed from Liked"
                         },
+                        inLibrary = library.liked.any { it.id == menuTrack.id },
                         onPin = { libraryStore.togglePinned(menuTrack); library = libraryStore.snapshot(); trackMenuTarget = null },
                         isPinned = library.pinned.any { it.id == menuTrack.id },
                         onDownload = {
@@ -4148,6 +4687,9 @@ private fun WideNavigation(
     onLibraryTarget: (String?) -> Unit = {},
     listenTogetherSelected: Boolean = false,
     onListenTogether: () -> Unit = {},
+    /** The user's playlists, under the Playlists button (as Spotify's desktop app). */
+    playlists: List<WindowsPlaylist> = emptyList(),
+    onOpenPlaylist: (WindowsPlaylist) -> Unit = {},
     onSelect: (AppSection) -> Unit,
 ) {
     Column(
@@ -4158,8 +4700,11 @@ private fun WideNavigation(
             Icon(Icons.Default.LibraryMusic, "Library", tint = if (selected == AppSection.Library) MaterialTheme.colors.primary else Color.White)
         }
         Divider(color = Color.White.copy(alpha = .12f), modifier = Modifier.padding(horizontal = 12.dp))
+        // Everything below Library scrolls as one: on a phone held sideways (short) the
+        // playlists below the buttons had no room left of their own and never showed.
+        val railScroll = rememberScrollState()
         Column(
-            Modifier.weight(1f).padding(top = 10.dp),
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(railScroll).padding(top = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -4168,6 +4713,35 @@ private fun WideNavigation(
             }
             IconButton(onClick = { onLibraryTarget("Downloaded"); onSelect(AppSection.Library) }) { Icon(Icons.Default.Download, "Offline music", tint = if (selected == AppSection.Library && libraryTarget == "Downloaded") MaterialTheme.colors.primary else SecondaryText) }
             IconButton(onClick = { onLibraryTarget("Playlists"); onSelect(AppSection.Library) }) { Icon(Icons.Default.QueueMusic, "Playlists", tint = if (selected == AppSection.Library && libraryTarget == "Playlists") MaterialTheme.colors.primary else SecondaryText) }
+            // The user's own playlists (pinned first), each by its cover (or the cover of the
+            // song added last when it has none of its own).
+            val own = remember(playlists) { playlists.filterNot { it.isLikedMusic() }.sortedByDescending { it.pinned } }
+            if (own.isNotEmpty()) {
+                Divider(color = Color.White.copy(alpha = .12f), modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp))
+                Column(
+                    Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    own.forEach { playlist ->
+                        val open = selected == AppSection.Library && libraryTarget == playlist.name
+                        Box(
+                            Modifier.size(46.dp)
+                                .then(if (open) Modifier.border(2.dp, MaterialTheme.colors.primary, RoundedCornerShape(8.dp)) else Modifier)
+                                .padding(if (open) 3.dp else 0.dp)
+                                .clip(RoundedCornerShape(if (open) 6.dp else 8.dp))
+                                .clickable { onOpenPlaylist(playlist) },
+                        ) {
+                            val art = playlist.sidebarArtwork
+                            if (art != null) Artwork(art, Modifier.fillMaxSize(), RoundedCornerShape(if (open) 6.dp else 8.dp))
+                            else Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = .1f)), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Default.QueueMusic, playlist.name, tint = SecondaryText, modifier = Modifier.size(22.dp))
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
         }
         Spacer(Modifier.height(72.dp))
     }
@@ -4202,7 +4776,12 @@ private fun LandscapeHeader(
     endInset: androidx.compose.ui.unit.Dp = 0.dp,
     /** Music player / lyrics page: the lyrics translate button, left of Listen Together. */
     showLyricsTranslation: Boolean = false,
+    /** Liquid Glass Material: the page under the header, for its glass (null: as before). */
+    glassBackdrop: GlassBackdrop? = null,
 ) {
+    val glassOn = glassBackdrop != null
+    val chipColor = if (glassOn) Color.Transparent else HeaderGlass
+    val chipBorder = if (glassOn) BorderStroke(0.8.dp, Color.White.copy(alpha = .16f)) else BorderStroke(1.dp, HeaderGlassBorder)
     var textFieldValue by remember {
         mutableStateOf(
             TextFieldValue(
@@ -4257,6 +4836,7 @@ private fun LandscapeHeader(
     Box(Modifier.fillMaxWidth().height(72.dp)) {
     // The shade behind the header. With the queue open at the left it fades in
     // from the panel's edge, so there is no hard line or bright strip next to it.
+    // With liquid glass this shade is all there is behind the header (no blur).
     Box(
         Modifier.fillMaxSize()
             .padding(start = (animatedQueueWidth - 40.dp).coerceAtLeast(0.dp), end = animatedEndInset)
@@ -4295,10 +4875,10 @@ private fun LandscapeHeader(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Surface(shape = CircleShape, color = HeaderGlass, border = BorderStroke(1.dp, HeaderGlassBorder), modifier = Modifier.size(44.dp).clickable(enabled = canGoBack, onClick = onBack)) {
+            Surface(shape = CircleShape, color = chipColor, border = chipBorder, modifier = Modifier.size(44.dp).headerGlass(glassBackdrop).clickable(enabled = canGoBack, onClick = onBack)) {
                 Box(contentAlignment = Alignment.Center) { Icon(Icons.Default.ArrowBack, "Back", tint = if (canGoBack) Color.White else SecondaryText.copy(alpha = .35f)) }
             }
-            Surface(shape = CircleShape, color = HeaderGlass, border = BorderStroke(1.dp, HeaderGlassBorder), modifier = Modifier.size(44.dp).clickable(enabled = canGoForward, onClick = onForward)) {
+            Surface(shape = CircleShape, color = chipColor, border = chipBorder, modifier = Modifier.size(44.dp).headerGlass(glassBackdrop).clickable(enabled = canGoForward, onClick = onForward)) {
                 Box(contentAlignment = Alignment.Center) { Icon(Icons.Default.ArrowBack, "Forward", tint = if (canGoForward) Color.White else SecondaryText.copy(alpha = .35f), modifier = Modifier.graphicsLayer { rotationZ = 180f }) }
             }
         }
@@ -4310,7 +4890,7 @@ private fun LandscapeHeader(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Surface(shape = CircleShape, color = HeaderGlass, border = BorderStroke(1.dp, HeaderGlassBorder), modifier = Modifier.size(44.dp).clickable(onClick = onHome)) {
+            Surface(shape = CircleShape, color = chipColor, border = chipBorder, modifier = Modifier.size(44.dp).headerGlass(glassBackdrop).clickable(onClick = onHome)) {
                 Box(contentAlignment = Alignment.Center) {
                     androidx.compose.animation.AnimatedContent(targetState = homeLoading) { loading ->
                         if (loading) {
@@ -4338,7 +4918,7 @@ private fun LandscapeHeader(
                         onQueryChange(newValue.text)
                     }
                 },
-                modifier = Modifier.width(searchWidth).clip(RoundedCornerShape(50)).border(1.dp, HeaderGlassBorder, RoundedCornerShape(50)).trackTextInputFocus().let { if (searchFocusRequester != null) it.focusRequester(searchFocusRequester) else it }
+                modifier = Modifier.width(searchWidth).headerGlass(glassBackdrop).clip(RoundedCornerShape(50)).border(if (glassOn) 0.8.dp else 1.dp, if (glassOn) Color.White.copy(alpha = .16f) else HeaderGlassBorder, RoundedCornerShape(50)).trackTextInputFocus().let { if (searchFocusRequester != null) it.focusRequester(searchFocusRequester) else it }
                 .onGloballyPositioned { coordinates ->
                     onSearchBounds(coordinates.positionInWindow().x.roundToInt(), coordinates.size.width)
                     SearchBoxBottom.windowPx = coordinates.positionInWindow().y + coordinates.size.height
@@ -4358,29 +4938,34 @@ private fun LandscapeHeader(
                     } else false
                 },
                 leadingIcon = { Icon(Icons.Default.Search, null, tint = SecondaryText) },
-                trailingIcon = if (textFieldValue.text.isNotBlank()) {
-                    {
-                        IconButton(onClick = {
+                // Clear (while there is text) left of Recognize song, at the box's right end.
+                // The text field centres a trailing icon narrower than 48 dp: Recognize song
+                // alone was centred there and moved right a little once Clear appeared. The
+                // row is now always at least that wide and keeps it at the same place.
+                trailingIcon = {
+                    Row(Modifier.widthIn(min = 48.dp).padding(end = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End) {
+                        if (textFieldValue.text.isNotBlank()) IconButton(onClick = {
                             textFieldValue = TextFieldValue("")
                             onQueryChange("")
                         }) {
                             Icon(Icons.Default.Close, "Clear search", tint = SecondaryText)
                         }
+                        RecognizeSongButton(glassBackdrop)
                     }
-                } else null,
-                placeholder = { Text("What do you want to play?") },
+                },
+                placeholder = { Text(LibrarySearch.placeholder ?: "What do you want to play?", maxLines = 1) },
                 singleLine = true,
                 // The keyboard's search key (Android keyboards often send it instead of Enter).
                 keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
                 keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = { onSubmit() }, onDone = { onSubmit() }, onGo = { onSubmit() }),
                 colors = TextFieldDefaults.textFieldColors(
-                    backgroundColor = HeaderGlass,
+                    backgroundColor = if (glassOn) Color.Transparent else HeaderGlass,
                     focusedIndicatorColor = Color.Transparent,
                     unfocusedIndicatorColor = Color.Transparent,
                 ),
             )
             // Android (landscape): full screen hides the status and navigation bars.
-            Surface(shape = CircleShape, color = HeaderGlass, border = BorderStroke(1.dp, HeaderGlassBorder), modifier = Modifier.size(44.dp).clickable { onFullscreen() }) {
+            Surface(shape = CircleShape, color = chipColor, border = chipBorder, modifier = Modifier.size(44.dp).headerGlass(glassBackdrop).clickable { onFullscreen() }) {
                 Box(contentAlignment = Alignment.Center) {
                     val androidFullscreen = AppPlatform.isPhone && PlatformAppFullscreen.enabled
                     Icon(if (androidFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen, "Fullscreen", tint = Color.White)
@@ -4394,7 +4979,7 @@ private fun LandscapeHeader(
         ) {
             // Android has it in the lyrics | translate pill instead.
             if (showLyricsTranslation && !AppPlatform.isPhone) LyricsTranslationButton(buttonSize = 44.dp, iconSize = 22.dp, backing = HeaderGlass)
-            Surface(shape = CircleShape, color = HeaderGlass, border = BorderStroke(1.dp, HeaderGlassBorder), modifier = Modifier.size(44.dp).clickable(onClick = onListenTogether)) {
+            Surface(shape = CircleShape, color = chipColor, border = chipBorder, modifier = Modifier.size(44.dp).headerGlass(glassBackdrop).clickable(onClick = onListenTogether)) {
                 Box(contentAlignment = Alignment.Center) { Icon(Icons.Default.Group, "Listen Together", tint = Color.White) }
             }
             val profilePhoto = WindowsPreferences.googleAccountPhoto()
@@ -4404,7 +4989,7 @@ private fun LandscapeHeader(
                     Box(contentAlignment = Alignment.Center) { Artwork(profilePhoto, Modifier.fillMaxSize(), CircleShape) }
                 }
             } else {
-                Surface(shape = CircleShape, color = HeaderGlass, border = BorderStroke(1.dp, HeaderGlassBorder), modifier = Modifier.size(44.dp).clickable(onClick = onProfile)) {
+                Surface(shape = CircleShape, color = chipColor, border = chipBorder, modifier = Modifier.size(44.dp).headerGlass(glassBackdrop).clickable(onClick = onProfile)) {
                     Box(contentAlignment = Alignment.Center) { Icon(Icons.Default.Person, "Profile", tint = Color.White) }
                 }
             }
@@ -4421,9 +5006,24 @@ private object MarqueeSwitch {
     val enabled: Boolean = AppPlatform.debugProp("marquee") != "0"
 }
 
+/** Where the lyrics' Sync button is (window pixels) while it shows: a tap there is Sync's own. */
+internal object LyricsSyncButton {
+    @kotlin.concurrent.Volatile var windowBounds: androidx.compose.ui.geometry.Rect? = null
+    /**
+     * When the latest press on Sync went down (pointer uptime). Phones take a touch near a
+     * small button as the button's own (up to 48 dp around it), outside its drawn bounds:
+     * Sync tells which presses it got, so those are left to it too.
+     */
+    @kotlin.concurrent.Volatile var lastDownUptimeMs: Long = -1L
+}
+
 /** Bottom edge of the header search box (window pixels), for the suggestions panel. */
 private object SearchBoxBottom {
     var windowPx by mutableStateOf(0f)
+    /** The bottom of the app (window px), for the suggestions to end above the keyboard. */
+    var appBottomPx by mutableStateOf(0f)
+    /** The app's top-left corner in the window. */
+    var appOrigin by mutableStateOf(androidx.compose.ui.geometry.Offset.Zero)
 }
 
 @Composable
@@ -4440,8 +5040,19 @@ private fun LandscapeSearchOverlay(
     onCatalog: (CatalogItem, String) -> Unit,
     onRemoveHistory: (String) -> Unit,
     onDismiss: () -> Unit,
+    followHeader: Boolean = false,
+    /** A Library page is on screen (its name): the box can search it or all of YouTube Music. */
+    libraryPage: String? = null,
+    inLibrary: Boolean = true,
+    onScope: (Boolean) -> Unit = {},
 ) {
     val overlayWidth = with(LocalDensity.current) { widthPx.toDp() }
+    // Searching the Library page: the page itself shows the matches; the panel is only
+    // the strip to search everywhere instead.
+    val libraryOnly = libraryPage != null && inLibrary
+    val typedQuery = query
+    @Suppress("NAME_SHADOWING")
+    val query = if (libraryOnly) "" else typedQuery
     var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
     var suggestionItems by remember { mutableStateOf(SearchResults()) }
     // The query whose suggestions have finished loading. Until then the panel
@@ -4480,6 +5091,11 @@ private fun LandscapeSearchOverlay(
     val origin = anchorOrigin ?: androidx.compose.ui.geometry.Offset.Zero
     val gapPx = with(density) { 8.dp.toPx() }
     val panelTopPx = SearchBoxBottom.windowPx.takeIf { it > 0f }?.let { it + gapPx } ?: with(density) { 66.dp.toPx() }
+    // Never over the keyboard: the panel ends above it (Android, iPhone).
+    val keyboardPx = WindowInsets.ime.getBottom(density).toFloat()
+    val panelMaxHeight = if (keyboardPx > 0f && SearchBoxBottom.appBottomPx > 0f) {
+        with(density) { (SearchBoxBottom.appBottomPx - keyboardPx - panelTopPx - 12.dp.toPx()).toDp() }.coerceIn(96.dp, 560.dp)
+    } else 560.dp
     Popup(
         alignment = Alignment.TopStart,
         offset = IntOffset((leftPx - origin.x).roundToInt(), (panelTopPx - origin.y).roundToInt()),
@@ -4488,25 +5104,36 @@ private fun LandscapeSearchOverlay(
         // suggestion arrives, which previously stopped further typing.
         properties = PopupProperties(focusable = false),
     ) {
+        // Opens with a move (it used to appear at once: an AnimatedVisibility that starts
+        // visible does not animate in). With the player's header it slides down the same
+        // way and time as the header.
+        val appear = remember { androidx.compose.animation.core.MutableTransitionState(false).apply { targetState = true } }
+        val headerSlidePx = with(density) { 72.dp.roundToPx() }
         AnimatedVisibility(
-            visible = true,
-            enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { -it / 12 },
+            visibleState = appear,
+            enter = if (followHeader) {
+                fadeIn(tween(300)) + slideInVertically(tween(300)) { -headerSlidePx }
+            } else fadeIn(tween(180)) + slideInVertically(tween(220)) { -it / 12 },
             exit = fadeOut(tween(150)) + slideOutVertically(tween(180)) { -it / 12 },
         ) {
             var panelOrigin by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+            // Liquid Glass Material (always on the iPhone): the panel is liquid glass over
+            // the app, like the menus. Otherwise the frosted panel as before.
+            val liquidPanel = LocalAppBackdrop.current != null
             // Redrawn every frame while open, so the blurred page follows what moves under it.
-            val frameTick by produceState(0L) { while (true) withFrameNanos { value = it } }
+            val frameTick by if (liquidPanel) remember { mutableStateOf(0L) } else produceState(0L) { while (true) withFrameNanos { value = it } }
             Surface(
-                modifier = Modifier.width(overlayWidth).heightIn(max = 560.dp).shadow(26.dp, RoundedCornerShape(22.dp))
+                modifier = Modifier.width(overlayWidth).heightIn(max = panelMaxHeight)
+                    .then(if (liquidPanel) Modifier.liquidGlassPanel(22.dp, elevation = 26.dp) else Modifier.shadow(26.dp, RoundedCornerShape(22.dp)))
                     .onGloballyPositioned { panelOrigin = it.positionInWindow() },
                 color = Color.Transparent,
                 shape = RoundedCornerShape(22.dp),
-                border = BorderStroke(1.dp, HeaderGlassBorder),
+                border = if (liquidPanel) null else BorderStroke(1.dp, HeaderGlassBorder),
             ) {
                 Box {
                 // Frosted glass like iOS: the page under the panel, blurred, under
                 // the search box's see-through grey, so the list stays readable.
-                Box(
+                if (!liquidPanel) Box(
                     Modifier.matchParentSize()
                         .blur(28.dp, androidx.compose.ui.draw.BlurredEdgeTreatment.Rectangle)
                         .drawBehind {
@@ -4518,10 +5145,17 @@ private fun LandscapeSearchOverlay(
                             }
                         },
                 )
-                Box(Modifier.matchParentSize().background(SearchPanelGlass))
+                if (!liquidPanel) Box(Modifier.matchParentSize().background(SearchPanelGlass))
                 androidx.compose.runtime.CompositionLocalProvider(LocalGlassListRows provides true) {
                 LazyColumn(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (query.isBlank() && history.isNotEmpty()) {
+                    if (libraryPage != null) item(key = "library-scope") {
+                        LibrarySearchScopeStrip(libraryPage, inLibrary, typedQuery, onScope) {
+                            // "Search ... everywhere": the text becomes the app's search (All).
+                            if (inLibrary) onScope(false)
+                            onSearch(typedQuery)
+                        }
+                    }
+                    if (!libraryOnly && query.isBlank() && history.isNotEmpty()) {
                         item { Text("Recent searches", color = SecondaryText, fontSize = 12.sp, modifier = Modifier.padding(start = 10.dp, bottom = 6.dp)) }
                         items(history.asReversed().take(10)) { term ->
                             Row(
@@ -4538,7 +5172,7 @@ private fun LandscapeSearchOverlay(
                     }
                     // Nothing to show yet for this search: a spinner (or a note when
                     // the search really found nothing).
-                    val nothingShown = query.isNotBlank() && suggestions.isEmpty() &&
+                    val nothingShown = !libraryOnly && query.isNotBlank() && suggestions.isEmpty() &&
                         suggestionItems.tracks.isEmpty() && suggestionItems.artists.isEmpty() &&
                         suggestionItems.albums.isEmpty() && suggestionItems.topResult == null
                     if (nothingShown && loading) item {
@@ -4597,6 +5231,67 @@ private fun LandscapeSearchOverlay(
             }
         }
     }
+}
+
+/** Library / All, and "Search ... on YouTube Music" (the panel on a Library page). */
+@Composable
+private fun LibrarySearchScopeStrip(
+    page: String,
+    inLibrary: Boolean,
+    query: String,
+    onScope: (Boolean) -> Unit,
+    onSearchEverywhere: () -> Unit,
+) {
+    Column {
+        Row(Modifier.padding(horizontal = 4.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            LibraryScopeChip(page, inLibrary) { onScope(true) }
+            LibraryScopeChip("All", !inLibrary) { onScope(false) }
+        }
+        if (inLibrary && query.isNotBlank()) {
+            Row(
+                Modifier.padding(top = 6.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClick = onSearchEverywhere).padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Default.Search, null, tint = SecondaryText, modifier = Modifier.size(19.dp))
+                Text(
+                    "Search \"${query.trim()}\" everywhere",
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 12.dp).weight(1f),
+                )
+                Icon(Icons.Default.ArrowBack, null, tint = SecondaryText, modifier = Modifier.size(18.dp).graphicsLayer { rotationZ = 180f })
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryScopeChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = if (selected) Color.White else Color.White.copy(alpha = .10f),
+        modifier = Modifier.clip(RoundedCornerShape(18.dp)).clickable(onClick = onClick),
+    ) {
+        Text(
+            label,
+            color = if (selected) Color.Black else Color.White,
+            fontSize = 13.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 180.dp).padding(horizontal = 14.dp, vertical = 7.dp),
+        )
+    }
+}
+
+/** The name a Library page goes by ("Library", "Liked", a playlist's or album's name). */
+internal fun libraryPageLabel(target: String?): String = when {
+    target == null -> LIBRARY_HUB
+    target.startsWith(LIBRARY_PLAYLIST_PREFIX) -> target.removePrefix(LIBRARY_PLAYLIST_PREFIX)
+    target.startsWith(LIBRARY_ALBUM_PREFIX) -> target.removePrefix(LIBRARY_ALBUM_PREFIX)
+    target.startsWith(LIBRARY_ARTIST_PREFIX) -> target.removePrefix(LIBRARY_ARTIST_PREFIX)
+    else -> target
 }
 
 /**
@@ -4960,7 +5655,7 @@ private fun DockSongBar(
             }
             BouncyIconButton(onClick = onPlayPause, keyPulse = PlaybackKeyAction.PlayPause, enabled = !isLoading || isPlaying, modifier = Modifier.size(44.dp)) {
                 if (isLoading) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
-                else Icon(if (isPlaying) Heroicons.PauseSolid else Heroicons.PlaySolid, "Play or pause", tint = Color.White, modifier = Modifier.size(26.dp))
+                else Icon(if (isPlaying) Heroicons.PauseSolid else Heroicons.PlaySolid, "Play or pause", tint = playPauseTint(), modifier = Modifier.size(26.dp))
             }
             BouncyIconButton(onClick = onNext, keyPulse = PlaybackKeyAction.Next, modifier = Modifier.size(44.dp)) {
                 Icon(Heroicons.Forward, "Next track", tint = Color.White, modifier = Modifier.size(26.dp))
@@ -5032,6 +5727,12 @@ internal fun CompactHeader(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            // A Library page below the Library: Back at the left of the box and Playlists
+            // Migration at its right (the box a little shorter on both sides, evenly).
+            val librarySubPage = LibraryHeader.onSubPage
+            if (librarySubPage) LibraryHeader.back?.let { back ->
+                HeaderRoundButton(Icons.Default.ArrowBack, "Back", glassBackdrop, back)
+            }
             TextField(
                 value = textFieldValue,
                 onValueChange = { value ->
@@ -5041,7 +5742,7 @@ internal fun CompactHeader(
                 modifier = Modifier.weight(1f)
                     // iPhone: liquid glass like the dock (drawn before the clip: see DockGlass);
                     // elsewhere the glass edge as before.
-                    .then(if (glassBackdrop != null) Modifier.liquidGlassBackground(glassBackdrop) else Modifier)
+                    .liquidGlassInteractive(glassBackdrop)
                     .clip(RoundedCornerShape(50))
                     .then(if (glassBackdrop != null) Modifier else Modifier.border(1.dp, HeaderGlassBorder, RoundedCornerShape(50)))
                     .trackTextInputFocus()
@@ -5054,14 +5755,19 @@ internal fun CompactHeader(
                         if (event.type == KeyEventType.KeyDown && (event.key == Key.Enter || event.key == Key.NumPadEnter)) { onSubmit(); true } else false
                     },
                 leadingIcon = { Icon(Icons.Default.Search, null, tint = SecondaryText) },
-                trailingIcon = if (textFieldValue.text.isNotBlank()) {
-                    {
-                        IconButton(onClick = { textFieldValue = TextFieldValue(""); onQueryChange("") }) {
+                // Clear (while there is text) left of Recognize song, at the box's right end.
+                // The text field centres a trailing icon narrower than 48 dp: Recognize song
+                // alone was centred there and moved right a little once Clear appeared. The
+                // row is now always at least that wide and keeps it at the same place.
+                trailingIcon = {
+                    Row(Modifier.widthIn(min = 48.dp).padding(end = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End) {
+                        if (textFieldValue.text.isNotBlank()) IconButton(onClick = { textFieldValue = TextFieldValue(""); onQueryChange("") }) {
                             Icon(Icons.Default.Close, "Clear search", tint = SecondaryText)
                         }
+                        RecognizeSongButton(glassBackdrop)
                     }
-                } else null,
-                placeholder = { Text("What do you want to play?", maxLines = 1) },
+                },
+                placeholder = { Text(LibrarySearch.placeholder ?: "What do you want to play?", maxLines = 1) },
                 singleLine = true,
                 // The keyboard's search key (Android keyboards often send it instead of Enter).
                 keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
@@ -5072,10 +5778,32 @@ internal fun CompactHeader(
                     unfocusedIndicatorColor = Color.Transparent,
                 ),
             )
-            if (onListenTogether != null) Surface(shape = CircleShape, color = HeaderGlass, border = BorderStroke(1.dp, HeaderGlassBorder), modifier = Modifier.size(44.dp).clip(CircleShape).clickable(onClick = onListenTogether)) {
+            if (onListenTogether != null) Surface(shape = CircleShape, color = if (glassBackdrop != null) Color.Transparent else HeaderGlass, border = if (glassBackdrop != null) BorderStroke(0.8.dp, Color.White.copy(alpha = .16f)) else BorderStroke(1.dp, HeaderGlassBorder), modifier = Modifier.size(44.dp).headerGlass(glassBackdrop).clip(CircleShape).clickable(onClick = onListenTogether)) {
                 Box(contentAlignment = Alignment.Center) { Icon(Icons.Default.Group, "Listen Together", tint = Color.White) }
             }
+            if (librarySubPage) LibraryHeader.migration?.let { migrate ->
+                HeaderRoundButton(Icons.Default.SwapHoriz, "Playlists Migration", glassBackdrop, migrate)
+            }
         }
+    }
+}
+
+/**
+ * A round header button beside the search box, in the same material as the box: liquid
+ * glass over the page (as the dock and the mini player) with Liquid Glass Material, the
+ * header's see-through grey otherwise.
+ */
+@Composable
+private fun HeaderRoundButton(icon: ImageVector, description: String, glassBackdrop: GlassBackdrop?, onClick: () -> Unit) {
+    Surface(
+        shape = CircleShape,
+        color = if (glassBackdrop != null) Color.Transparent else HeaderGlass,
+        border = if (glassBackdrop != null) BorderStroke(0.8.dp, Color.White.copy(alpha = .16f)) else BorderStroke(1.dp, HeaderGlassBorder),
+        // Clear glass: pulled up past the page (under the status bar) the tinted glass bent
+        // the empty space there into black round the button.
+        modifier = Modifier.size(44.dp).liquidGlassInteractive(glassBackdrop, clear = true).clip(CircleShape).clickable(onClick = onClick),
+    ) {
+        Box(contentAlignment = Alignment.Center) { Icon(icon, description, tint = Color.White) }
     }
 }
 
@@ -5163,7 +5891,7 @@ private data class ProfileRoute(val page: ProfilePage, val settingsSubpage: Stri
     val depth: Int
         get() = when (page) {
             ProfilePage.Home -> 0
-            ProfilePage.Integrations, ProfilePage.Login -> 1
+            ProfilePage.Integrations, ProfilePage.Login, ProfilePage.Recognitions -> 1
             ProfilePage.Settings -> if (settingsSubpage == null) 1 else 2
             ProfilePage.Discord, ProfilePage.LastFm -> 2
             ProfilePage.ListenTogether -> if (listenTogetherSettings) 3 else 2
@@ -5199,6 +5927,7 @@ private fun ProfileRouteContent(
                     ProfilePage.LastFm -> "Last.fm Integration"
                     ProfilePage.Settings -> "Settings"
                     ProfilePage.Login -> "Google login"
+                    ProfilePage.Recognitions -> "Recognition History"
                 },
                 color = Color.White,
                 fontSize = 24.sp,
@@ -5213,7 +5942,8 @@ private fun ProfileRouteContent(
             ProfilePage.Discord -> DiscordIntegrationPage()
             ProfilePage.LastFm -> LastFmIntegrationPage()
             ProfilePage.Settings -> SettingsPage(compact, route.settingsSubpage, onSettingsSubpage, onOpenIntegrations = { onOpenPage(ProfilePage.Integrations) })
-            ProfilePage.Login -> GoogleLoginView { onSignedIn() }
+            ProfilePage.Login -> GoogleLoginView(onBack = onBack) { onSignedIn() }
+            ProfilePage.Recognitions -> RecognitionHistoryPage(compact)
         }
     }
 }
@@ -5275,6 +6005,9 @@ private fun ProfileHomePage(
                 autoSync = it; WindowsPreferences.setAutoSync(it)
             }
         }
+        SettingsGroup("Music") {
+            SettingRow("Music Recognition History", "Songs you recognized, by date", leading = LineIcons.Listen) { onOpenPage(ProfilePage.Recognitions) }
+        }
         SettingsGroup("Services") {
             SettingRow("Integrations", "Discord, Last.fm and Listen Together", leading = Icons.Default.Extension) { onOpenPage(ProfilePage.Integrations) }
             SettingRow("Settings", "Appearance, playback and app preferences", leading = Icons.Default.Settings, badge = updateBadgeCount) { onOpenPage(ProfilePage.Settings) }
@@ -5326,6 +6059,8 @@ private fun ListenTogetherPage(showSettings: Boolean, compact: Boolean, onBack: 
         (roomCode != null && (connection == ListenTogetherConnection.Connecting || connection == ListenTogetherConnection.Connected))
     val busy = connection == ListenTogetherConnection.Connecting
     val pageScroll = rememberScrollState()
+    // Liquid Glass Material: the page's buttons in transparent liquid glass (see InPageGlass).
+    InPageGlass(Modifier.fillMaxWidth()) {
     Column(Modifier.fillMaxWidth().pageScrollbar(pageScroll).verticalScroll(pageScroll)) {
         // Title, connection state and the Listen Together settings.
         Row(Modifier.fillMaxWidth().padding(bottom = 20.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -5333,6 +6068,7 @@ private fun ListenTogetherPage(showSettings: Boolean, compact: Boolean, onBack: 
             // (Integrations, or the page before the Listen Together button was pressed).
             if (compact && onBack != null) {
                 if (AppPlatform.isIos) LiquidGlassCircleButton(Icons.Default.ArrowBack, "Back", onBack, Modifier.padding(end = 12.dp), size = 40.dp, iconSize = 21.dp)
+                else if (LocalInPageGlass.current != null) LiquidGlassCircleButton(Icons.Default.ArrowBack, "Back", onBack, Modifier.padding(end = 12.dp), size = 40.dp, iconSize = 21.dp, backdrop = LocalInPageGlass.current)
                 else Surface(
                     shape = CircleShape,
                     color = HeaderGlass,
@@ -5348,7 +6084,12 @@ private fun ListenTogetherPage(showSettings: Boolean, compact: Boolean, onBack: 
             }
             ListenTogetherStatusPill(connection)
             Spacer(Modifier.width(6.dp))
-            IconButton(onClick = { ListenTogetherUi.settingsOpen = true }) { Icon(Icons.Default.Settings, "Listen Together settings", tint = Color.White) }
+            val settingsGlass = LocalInPageGlass.current
+            if (settingsGlass != null) {
+                LiquidGlassCircleButton(Icons.Default.Settings, "Listen Together settings", { ListenTogetherUi.settingsOpen = true }, size = 40.dp, iconSize = 21.dp, backdrop = settingsGlass)
+            } else {
+                IconButton(onClick = { ListenTogetherUi.settingsOpen = true }) { Icon(Icons.Default.Settings, "Listen Together settings", tint = Color.White) }
+            }
         }
 
         // Creating / joining a room (or leaving it) cross-fades to the other layout,
@@ -5399,7 +6140,8 @@ private fun ListenTogetherPage(showSettings: Boolean, compact: Boolean, onBack: 
                                     color = SecondaryText, fontSize = 12.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                                 )
                             }
-                            TextButton(onClick = { WindowsListenTogetherClient.rejectSuggestion(suggestion.suggestionId) }) { Text("Decline", color = Color.White) }
+                            if (LocalInPageGlass.current != null) { GlassButton(onClick = { WindowsListenTogetherClient.rejectSuggestion(suggestion.suggestionId) }) { Text("Decline") }; Spacer(Modifier.width(8.dp)) }
+                            else TextButton(onClick = { WindowsListenTogetherClient.rejectSuggestion(suggestion.suggestionId) }) { Text("Decline", color = Color.White) }
                             Spacer(Modifier.width(4.dp))
                             GlassButton(prominent = true, onClick = { WindowsListenTogetherClient.approveSuggestion(suggestion.suggestionId) }) { Text("Add") }
                         }
@@ -5437,11 +6179,16 @@ private fun ListenTogetherPage(showSettings: Boolean, compact: Boolean, onBack: 
                                 Text(request.username, color = Color.White, fontSize = 15.sp, maxLines = 1)
                                 Text("Wants to join", color = SecondaryText, fontSize = 12.sp)
                             }
-                            TextButton(onClick = {
+                            val block = {
                                 com.recordlabs.desktop.data.AppSettings.blockListener(request.username)
                                 WindowsListenTogetherClient.rejectJoin(request.userId)
-                            }) { Text("Block", color = SecondaryText) }
-                            TextButton(onClick = { WindowsListenTogetherClient.rejectJoin(request.userId) }) { Text("Decline", color = Color.White) }
+                            }
+                            if (LocalInPageGlass.current != null) {
+                                GlassButton(onClick = block) { Text("Block", color = SecondaryText) }
+                                Spacer(Modifier.width(8.dp))
+                            } else TextButton(onClick = block) { Text("Block", color = SecondaryText) }
+                            if (LocalInPageGlass.current != null) { GlassButton(onClick = { WindowsListenTogetherClient.rejectJoin(request.userId) }) { Text("Decline") }; Spacer(Modifier.width(8.dp)) }
+                            else TextButton(onClick = { WindowsListenTogetherClient.rejectJoin(request.userId) }) { Text("Decline", color = Color.White) }
                             Spacer(Modifier.width(4.dp))
                             GlassButton(prominent = true, onClick = { WindowsListenTogetherClient.approveJoin(request.userId) }) { Text("Allow") }
                         }
@@ -5540,6 +6287,7 @@ private fun ListenTogetherPage(showSettings: Boolean, compact: Boolean, onBack: 
         }
         // Room at the end so the floating mini player never covers the last item.
         Spacer(Modifier.height(MiniPlayerClearance + LocalBottomBarInset.current))
+    }
     }
 }
 
@@ -5889,7 +6637,10 @@ private fun HomePage(
     library: com.recordlabs.desktop.data.WindowsLibrarySnapshot? = null,
 ) {
     var selectedChip by remember { mutableStateOf<HomeChip?>(null) }
-    val speedDial = remember(library?.pinned, library?.listenedTracks, library?.history, feed) { speedDialItems(library, feed) }
+    // A new mix each time Home loads or is pulled to refresh (it was always the same songs);
+    // songs played meanwhile do not reshuffle it.
+    val speedDialSeed = remember(feed) { kotlin.random.Random.nextLong() }
+    val speedDial = remember(library?.pinned, speedDialSeed, feed) { speedDialItems(library, feed, speedDialSeed) }
     val pinnedIds = remember(library?.pinned) { library?.pinned.orEmpty().mapTo(HashSet()) { it.id } }
     var isRefreshing by remember { mutableStateOf(false) }
 
@@ -6129,19 +6880,81 @@ private fun HomeShelfSection(shelf: HomeShelf, compact: Boolean, onTrackMore: (T
 @Composable
 private fun HomeMoodFilters(chips: List<HomeChip>, selected: HomeChip?, onSelect: (HomeChip) -> Unit) {
     val scrollState = rememberScrollState()
+    GlassChipRow(Modifier.fillMaxWidth()) { glass ->
     Row(
         Modifier.fillMaxWidth().horizontalScroll(scrollState).dragHorizontally(scrollState).padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         chips.forEach { chip ->
-            Surface(
-                modifier = Modifier.clickable { onSelect(chip) },
-                color = if (selected?.params == chip.params) Accent else Elevated,
-                shape = RoundedCornerShape(22.dp),
-            ) {
-                Text(chip.title, color = if (selected?.params == chip.params) Color.Black else SecondaryText, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp))
-            }
+            val isSelected = selected?.params == chip.params
+            CategoryChip(
+                chip.title, isSelected, glass, { onSelect(chip) },
+                idleColor = Elevated, idleText = SecondaryText, radius = 22.dp,
+                padding = PaddingValues(horizontal = 16.dp, vertical = 9.dp),
+            )
         }
+    }
+    }
+}
+
+/**
+ * A row of category chips (Home's moods, the search filters): with Settings > Appearance >
+ * Liquid Glass Material, clear liquid glass that stretches when pulled, as the other glass
+ * buttons. Their glass reads a see-through recording beside the chips (never the chips
+ * themselves), so the page behind shows through clearly with the glass's lit rim.
+ */
+@Composable
+private fun GlassChipRow(modifier: Modifier = Modifier, bleed: Dp = 0.dp, content: @Composable (GlassBackdrop?) -> Unit) {
+    val glass = rememberGlassBackdrop(onDemand = true)
+    // [bleed]: the row reaches that far past both sides (its scrolling content padded back
+    // in by as much, see LocalChipRowBleed), so a chip stretched to the side is not cut
+    // off at the row's edge.
+    Box(modifier.chipRowBleed(bleed)) {
+        if (glass != null) Box(Modifier.matchParentSize().glassBackdropSource(glass))
+        androidx.compose.runtime.CompositionLocalProvider(LocalChipRowBleed provides bleed) { content(glass) }
+    }
+}
+
+/** How far a [GlassChipRow] reaches past its sides: its chips' scrolling Row pads by as much. */
+private val LocalChipRowBleed = androidx.compose.runtime.staticCompositionLocalOf { 0.dp }
+
+private fun Modifier.chipRowBleed(bleed: Dp): Modifier = if (bleed <= 0.dp) this else layout { measurable, constraints ->
+    val extra = bleed.roundToPx()
+    val wide = if (constraints.hasBoundedWidth) constraints.copy(minWidth = constraints.minWidth + extra * 2, maxWidth = constraints.maxWidth + extra * 2) else constraints
+    val placeable = measurable.measure(wide)
+    val width = if (constraints.hasBoundedWidth) (placeable.width - extra * 2).coerceAtLeast(0) else placeable.width
+    layout(width, placeable.height) { placeable.place(-extra, 0) }
+}
+
+@Composable
+private fun CategoryChip(
+    label: String,
+    selected: Boolean,
+    glass: GlassBackdrop?,
+    onClick: () -> Unit,
+    idleColor: Color,
+    idleText: Color,
+    radius: Dp,
+    padding: PaddingValues,
+) {
+    val shape = RoundedCornerShape(radius)
+    val onGlass = glass != null
+    Surface(
+        modifier = Modifier.liquidGlassInteractive(glass, clear = true),
+        color = when {
+            selected -> Accent
+            onGlass -> Color.Transparent
+            else -> idleColor
+        },
+        border = if (onGlass && !selected) BorderStroke(0.8.dp, Color.White.copy(alpha = 0.16f)) else null,
+        shape = shape,
+    ) {
+        Text(
+            label,
+            color = if (selected) Color.Black else if (onGlass) Color.White else idleText,
+            fontSize = 13.sp,
+            modifier = Modifier.clip(shape).clickable(onClick = onClick).padding(padding),
+        )
     }
 }
 
@@ -6361,7 +7174,8 @@ private fun SearchPage(
 
     Column(Modifier.fillMaxSize()) {
         // Portrait: the search box is in the see-through header above the page.
-        Spacer(Modifier.height((if (compact) 72.dp else 56.dp) + statusBarRoom(compact)))
+        // Landscape: a little room under the search box (the filter chips touched it).
+        Spacer(Modifier.height((if (compact) 72.dp else 64.dp) + statusBarRoom(compact)))
         if (compact) {
             // Typing in the header after a search goes back to the suggestions.
             LaunchedEffect(query) {
@@ -6375,13 +7189,19 @@ private fun SearchPage(
 
         val currentResults = results
         if (submittedQuery != null && currentResults?.filters?.isNotEmpty() == true) {
+            GlassChipRow(Modifier.fillMaxWidth()) { glass ->
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 currentResults.filters.forEach { chip ->
-                    LibraryFilterChip(chip, filter == chip) { filter = chip }
+                    CategoryChip(
+                        chip, filter == chip, glass, { filter = chip },
+                        idleColor = SurfaceColor, idleText = Color.White, radius = 18.dp,
+                        padding = PaddingValues(horizontal = 15.dp, vertical = 8.dp),
+                    )
                 }
+            }
             }
         }
         
@@ -6664,7 +7484,8 @@ private fun LibraryPage(
     // Every Library page change goes through [onNavigate], so Back/Forward
     // move between Library pages (Library > Liked > Back = Library).
     val selected = requestedTarget.value ?: LIBRARY_HUB
-    var query by remember(selected) { mutableStateOf("") }
+    // Typed in the header's search box (see LibrarySearch): this page narrows to it.
+    val query = LibrarySearch.filterText
     var localTracks by remember { mutableStateOf<List<Track>>(emptyList()) }
     var localLoading by remember { mutableStateOf(false) }
     var localRefresh by remember { mutableStateOf(0) }
@@ -6679,7 +7500,21 @@ private fun LibraryPage(
 
     val playlist = selected.removePrefixOrNull(LIBRARY_PLAYLIST_PREFIX)?.let { name -> library.playlists.firstOrNull { it.name == name } }
     // Worked out again only when the library itself changes (not per keystroke).
-    val savedTracks = remember(library) { (library.liked + library.playlists.flatMap { it.tracks } + library.history).distinctBy(Track::id) }
+    // Songs: the liked songs ("Add to library"), A to Z (the Liked page keeps them in the
+    // order they were added). It also listed every song played and the playlists' songs.
+    val savedTracks = remember(library) { library.liked.distinctBy(Track::id).sortedBy { it.title.lowercase() } }
+    // The Library's playlists: the account's "Liked Music" is the Liked page; pinned ones first.
+    val ownPlaylists = remember(library) { library.playlists.filterNot { it.isLikedMusic() }.sortedByDescending { it.pinned } }
+    var menuPlaylist by remember { mutableStateOf<WindowsPlaylist?>(null) }
+    // The playlist whose cover is being chosen (the picker outlives its menu).
+    var coverPlaylist by remember { mutableStateOf<WindowsPlaylist?>(null) }
+    val pickCover = rememberImagePicker { image ->
+        val target = coverPlaylist
+        coverPlaylist = null
+        if (target != null && image != null) PlaylistActions.setCover(target, image)
+    }
+    var editPlaylist by remember { mutableStateOf<WindowsPlaylist?>(null) }
+    var deletePlaylist by remember { mutableStateOf<WindowsPlaylist?>(null) }
     val allKnownTracks = remember(savedTracks, library, localTracks) { (savedTracks + library.listenedTracks.map { it.track } + localTracks).distinctBy(Track::id) }
     val downloadedTracks = remember(allKnownTracks, com.recordlabs.desktop.data.AppDataEvents.storageGeneration) { (OfflineBridge.downloadedTracks() + allKnownTracks).distinctBy(Track::id).filter { AudioCacheBridge.isDownloaded(it.id) } }
     // Cache files are checked off the UI thread.
@@ -6693,7 +7528,7 @@ private fun LibraryPage(
     val monthlyTracks = remember(library, now) { library.mostPlayed(sinceMs = timeAgoMillis(months = 1)) }
     val weeklyTracks = remember(library, now) { library.mostPlayed(sinceMs = timeAgoMillis(weeks = 1)) }
     val albumGroups = remember(allKnownTracks) { allKnownTracks.filter { it.album.isNotBlank() }.groupBy { it.album } }
-    val artistGroups = remember(allKnownTracks) { allKnownTracks.filter { it.artist.isNotBlank() && it.artist != "YouTube Music" }.groupBy { it.artist } }
+    val artistGroups = remember(allKnownTracks) { allKnownTracks.filter { it.artist.isNotBlank() && !it.artist.isPlaceholderArtist() }.groupBy { it.artist } }
     val albumName = selected.removePrefixOrNull(LIBRARY_ALBUM_PREFIX)
     val artistName = selected.removePrefixOrNull(LIBRARY_ARTIST_PREFIX)
 
@@ -6734,17 +7569,47 @@ private fun LibraryPage(
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
+    // Clear of the floating header bar (back/home/search) on wide windows.
+    val headerRoom = (if (compact) 72.dp else 76.dp) + statusBarRoom(compact)
+    // Phone: a song list below the Library (Liked, a playlist, ...) starts just under the
+    // header and scrolls on under its glass, as Home does (it left a black band there).
+    val listUnderHeader = compact && !showChips && collectionTracks != null &&
+        !(selected == "Local Music" && collectionTracks.isEmpty())
+    val pageTitle = when {
+        selected == LIBRARY_HUB -> "Library"
+        selected in chipViews -> selected
+        else -> ""
+    }
+    // Each Library page keeps its own scroll position.
+    val listState = remember(selected) { androidx.compose.foundation.lazy.LazyListState() }
+    val gridStateHolder = remember(selected) { arrayOfNulls<androidx.compose.foundation.lazy.grid.LazyGridState>(1) }
+    // Pull down at the top of a Library page (as on Home): the account's playlists and
+    // their covers are read again.
+    var libraryRefreshing by remember { mutableStateOf(false) }
+    val libraryScope = rememberCoroutineScope()
+    PullToRefreshBox(
+        refreshing = libraryRefreshing,
+        onRefresh = {
+            libraryScope.launch {
+                libraryRefreshing = true
+                runCatching { LibraryHeader.refresh?.invoke() }
+                libraryRefreshing = false
+            }
+        },
+        atTop = {
+            val grid = gridStateHolder[0]
+            listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0 &&
+                (grid == null || (grid.firstVisibleItemIndex == 0 && grid.firstVisibleItemScrollOffset == 0))
+        },
+        modifier = Modifier.fillMaxSize(),
+        topInset = headerRoom,
+    ) {
         Column(Modifier.fillMaxSize().padding(horizontal = if (compact) 12.dp else 20.dp)) {
-            // Clear of the floating header bar (back/home/search) on wide windows.
-            Spacer(Modifier.height((if (compact) 72.dp else 76.dp) + statusBarRoom(compact)))
-            Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (!listUnderHeader) Spacer(Modifier.height(headerRoom))
+            // Pages below the Library have their own heading (no empty title row above it).
+            if (pageTitle.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    when {
-                        selected == LIBRARY_HUB -> "Library"
-                        selected in chipViews -> selected
-                        else -> ""
-                    },
+                    pageTitle,
                     color = Color.White,
                     fontSize = if (selected == LIBRARY_HUB) 28.sp else 24.sp,
                     fontWeight = FontWeight.Bold,
@@ -6752,34 +7617,25 @@ private fun LibraryPage(
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (!compact) LibrarySearchField(query, { query = it }, Modifier.width(320.dp))
             }
-            if (compact) Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                // Portrait has no header bar with Back: Library's own pages get one, beside the search box.
-                if (selected != LIBRARY_HUB) {
-                    if (AppPlatform.isIos) LiquidGlassCircleButton(Icons.Default.ArrowBack, "Back", { if (!onBack()) onNavigate(null) }, Modifier.padding(end = 10.dp))
-                    else Surface(
-                        shape = CircleShape,
-                        color = HeaderGlass,
-                        border = BorderStroke(1.dp, HeaderGlassBorder),
-                        modifier = Modifier.padding(end = 10.dp).size(44.dp).clip(CircleShape).clickable { if (!onBack()) onNavigate(null) },
-                    ) {
-                        Box(contentAlignment = Alignment.Center) { Icon(Icons.Default.ArrowBack, "Back", tint = Color.White) }
-                    }
-                }
-                LibrarySearchField(query, { query = it }, Modifier.weight(1f))
-            }
+            // Portrait: Back for Library's own pages is beside the header's search box
+            // (LibraryHeader), not on the page.
             if (showChips) {
-                Row(Modifier.horizontalScroll(rememberScrollState()).padding(bottom = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Liquid Glass Material: the same transparent glass chips as Home's.
+                GlassChipRow(Modifier.fillMaxWidth(), bleed = if (compact) 12.dp else 20.dp) { glass ->
+                Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = LocalChipRowBleed.current).padding(bottom = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     chipViews.forEach { name ->
                         // The chosen chip again returns to the Library hub.
-                        LibraryFilterChip(name, selected == name) { onNavigate(if (selected == name) null else name) }
+                        CategoryChip(
+                            name, selected == name, glass, { onNavigate(if (selected == name) null else name) },
+                            idleColor = SurfaceColor, idleText = Color.White, radius = 18.dp,
+                            padding = PaddingValues(horizontal = 15.dp, vertical = 8.dp),
+                        )
                     }
+                }
                 }
             }
 
-            // Each Library page keeps its own scroll position.
-            val listState = remember(selected) { androidx.compose.foundation.lazy.LazyListState() }
             when {
                 selected == LIBRARY_HUB -> LazyColumn(Modifier.fillMaxSize().pageScrollbar(listState), state = listState, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     item {
@@ -6794,12 +7650,12 @@ private fun LibraryPage(
                             item { LibraryHubTile("Local Music", "MP3, FLAC & more", Icons.Default.MusicNote, Color(0xFF455A64)) { onNavigate("Local Music") } }
                         }
                     }
-                    val playlists = library.playlists.filter { query.isBlank() || it.name.contains(query, true) }
+                    val playlists = ownPlaylists.filter { query.isBlank() || it.name.contains(query, true) }
                     item { LibrarySectionTitle("Playlists") }
                     if (playlists.isEmpty()) {
                         item { Text(if (query.isBlank()) "No playlists yet. Use + to create one." else "No playlists match \"$query\".", color = SecondaryText, fontSize = 13.sp) }
                     }
-                    items(playlists) { item -> LibraryPlaylistRow(item) { openPlaylist(item) } }
+                    items(playlists) { item -> LibraryPlaylistRow(item, onMore = { menuPlaylist = item }) { openPlaylist(item) } }
                     if (query.isNotBlank()) {
                         val songs = savedTracks.filter(::matches)
                         item { LibrarySectionTitle("Songs") }
@@ -6813,7 +7669,7 @@ private fun LibraryPage(
                     val savedPlaylists = library.savedCollections
                         .filter { it.kind == "Playlist" && library.playlists.none { own -> own.browseId == it.browseId } }
                         .map { WindowsPlaylist(name = it.title, browseId = it.browseId) }
-                    val playlists = (library.playlists + savedPlaylists).filter { query.isBlank() || it.name.contains(query, true) }
+                    val playlists = (ownPlaylists + savedPlaylists).filter { query.isBlank() || it.name.contains(query, true) }
                     if (playlists.isEmpty()) {
                         LibraryEmptyState(
                             Icons.Default.QueueMusic,
@@ -6821,15 +7677,19 @@ private fun LibraryPage(
                             if (query.isBlank()) "Create one with the + button." else "",
                         )
                     } else LazyColumn(Modifier.fillMaxSize().pageScrollbar(listState), state = listState, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        items(playlists) { item -> LibraryPlaylistRow(item) { openPlaylist(item) } }
+                        items(playlists) { item ->
+                            // Playlists saved from someone else's page have no menu (not ours to change).
+                            val own = library.playlists.any { it.name == item.name && it.browseId == item.browseId }
+                            LibraryPlaylistRow(item, onMore = if (own) ({ menuPlaylist = item }) else null) { openPlaylist(item) }
+                        }
                         item { Spacer(Modifier.height(120.dp + LocalBottomBarInset.current)) }
                     }
                 }
                 selected == "Albums" || selected == "Artists" -> {
                     val albums = selected == "Albums"
-                    val groups = (if (albums) albumGroups else artistGroups).entries
-                        .filter { query.isBlank() || it.key.contains(query, true) || (albums && it.value.any { track -> track.artist.contains(query, true) }) }
-                        .sortedBy { it.key.lowercase() }
+                    // Only what was saved ("Save to library" on an album's or artist's page): it also
+                    // grouped every song liked or played by album and artist.
+                    val groups = emptyList<Map.Entry<String, List<Track>>>()
                     // Albums and artists saved from their pages come first.
                     val savedOfKind = library.savedCollections.filter {
                         it.kind == (if (albums) "Album" else "Artist") &&
@@ -6840,10 +7700,11 @@ private fun LibraryPage(
                         LibraryEmptyState(
                             if (albums) Icons.Default.Album else Icons.Default.Person,
                             if (query.isNotBlank()) "Nothing matches \"$query\"" else if (albums) "No albums yet" else "No artists yet",
-                            if (query.isNotBlank()) "" else "Songs you like, play or add to playlists are grouped here.",
+                            if (query.isNotBlank()) "" else if (albums) "Albums you save with \"Save to library\" show up here." else "Artists you save with \"Save to library\" show up here.",
                         )
                     } else {
                         val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+                        gridStateHolder[0] = gridState
                         LazyVerticalGrid(
                             columns = GridCells.Adaptive(if (compact) 140.dp else 160.dp),
                             state = gridState,
@@ -6900,7 +7761,29 @@ private fun LibraryPage(
                         }
                     }
                 }
-                selected == "Podcasts" -> LibraryEmptyState(Icons.Default.Radio, "No podcasts saved yet", "Saved podcast episodes will show up here.")
+                selected == "Podcasts" -> {
+                    // Only podcasts saved with "Save to library".
+                    val podcasts = library.savedCollections.filter {
+                        it.kind == "Podcast" && (query.isBlank() || it.title.contains(query, true) || it.subtitle.contains(query, true))
+                    }
+                    val openCatalog = LocalOpenCatalog.current
+                    if (podcasts.isEmpty()) LibraryEmptyState(Icons.Default.Radio, if (query.isBlank()) "No podcasts saved yet" else "Nothing matches \"$query\"", if (query.isBlank()) "Podcasts you save with \"Save to library\" show up here." else "")
+                    else LazyColumn(Modifier.fillMaxSize().pageScrollbar(listState), state = listState, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items(podcasts) { saved ->
+                            Row(
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { openCatalog(saved.title, saved.kind, saved.browseId, null, null) }.padding(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Artwork(saved.artworkUrl, Modifier.size(54.dp), RoundedCornerShape(8.dp))
+                                Column(Modifier.padding(start = 12.dp)) {
+                                    Text(saved.title, color = Color.White, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                    Text(saved.subtitle, color = SecondaryText, fontSize = 12.sp, maxLines = 1)
+                                }
+                            }
+                        }
+                        item { Spacer(Modifier.height(120.dp + LocalBottomBarInset.current)) }
+                    }
+                }
                 selected == "Local Music" && collectionTracks.isNullOrEmpty() -> {
                     if (localLoading) {
                         Box(Modifier.fillMaxWidth().padding(top = 56.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Accent) }
@@ -6913,7 +7796,10 @@ private fun LibraryPage(
                         }
                     }
                 }
-                collectionTracks != null -> LazyColumn(Modifier.fillMaxSize().pageScrollbar(listState), state = listState, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                collectionTracks != null -> LazyColumn(
+                    Modifier.fillMaxSize().pageScrollbar(listState), state = listState, verticalArrangement = Arrangement.spacedBy(4.dp),
+                    contentPadding = PaddingValues(top = if (listUnderHeader) headerRoom + 6.dp else 0.dp),
+                ) {
                     if (selected != "Songs") item {
                         val headerArt = collectionTracks.firstNotNullOfOrNull { it.artworkUrl?.takeIf(String::isNotBlank) }
                         val (icon, color) = when (selected) {
@@ -6940,7 +7826,7 @@ private fun LibraryPage(
                             compact = compact,
                             title = title,
                             subtitle = listOf(subtitle, songCount(collectionTracks.size)).filter(String::isNotBlank).joinToString(" • "),
-                            artworkUrl = headerArt.takeIf { albumName != null || artistName != null || playlist != null },
+                            artworkUrl = playlist?.coverUrl ?: headerArt.takeIf { albumName != null || artistName != null || playlist != null },
                             circleArtwork = artistName != null,
                             icon = icon,
                             color = color,
@@ -6996,30 +7882,63 @@ private fun LibraryPage(
             }
         }
         if (selected == LIBRARY_HUB || selected == "Playlists") {
-            FloatingActionButton(
-                onClick = { showCreatePlaylist = true },
-                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 104.dp + LocalBottomBarInset.current),
-                backgroundColor = Accent,
-                contentColor = Color.Black,
-            ) { Icon(Icons.Default.Add, "Create playlist") }
+            // Liquid Glass Material: both buttons in clear liquid glass that stretches when
+            // pulled, as the navigation bar (no dark fill or shadow); otherwise as before.
+            // Just above the mini player (they sat a long way above it).
+            InPageGlass(Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 78.dp + LocalBottomBarInset.current)) {
+                val fabGlass = LocalInPageGlass.current
+                Column(
+                    // Room for the glass to stretch without being cut off.
+                    Modifier.padding(if (fabGlass != null) 12.dp else 0.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    // Playlists Migration, above "+" (bring playlists from other apps, or take yours to them).
+                    if (fabGlass != null) {
+                        LiquidGlassCircleButton(Icons.Default.SwapHoriz, "Playlists Migration", { LibraryHeader.migration?.invoke() }, size = 46.dp, iconSize = 22.dp, backdrop = fabGlass, clear = true)
+                        LiquidGlassCircleButton(Icons.Default.Add, "Create playlist", { showCreatePlaylist = true }, size = 56.dp, iconSize = 28.dp, tint = Accent, backdrop = fabGlass, clear = true)
+                    } else {
+                        FloatingActionButton(
+                            onClick = { LibraryHeader.migration?.invoke() },
+                            modifier = Modifier.size(46.dp),
+                            backgroundColor = Elevated,
+                            contentColor = Color.White,
+                        ) { Icon(Icons.Default.SwapHoriz, "Playlists Migration") }
+                        FloatingActionButton(
+                            onClick = { showCreatePlaylist = true },
+                            backgroundColor = Accent,
+                            contentColor = Color.Black,
+                        ) { Icon(Icons.Default.Add, "Create playlist") }
+                    }
+                }
+            }
         }
         if (showCreatePlaylist) {
-            AlertDialog(
-                onDismissRequest = { showCreatePlaylist = false },
-                title = { Text("Create playlist") },
-                text = { GlassTextField(value = playlistName, onValueChange = { playlistName = it }, placeholder = { Text("Playlist name") }, singleLine = true, modifier = Modifier.fillMaxWidth().trackTextInputFocus()) },
-                confirmButton = {
-                    TextButton(onClick = {
-                        if (onCreatePlaylist(playlistName)) {
-                            val created = playlistName.trim()
-                            playlistName = ""
-                            showCreatePlaylist = false
-                            onNavigate(LIBRARY_PLAYLIST_PREFIX + created)
-                        }
-                    }) { Text("Create") }
-                },
-                dismissButton = { TextButton(onClick = { showCreatePlaylist = false }) { Text("Cancel") } },
+            PlaylistEditorDialog(initial = null, onDismiss = { showCreatePlaylist = false }) { title, description, privacy ->
+                PlaylistActions.create(title, description, privacy).also { made ->
+                    if (made) onNavigate(LIBRARY_PLAYLIST_PREFIX + title.trim())
+                }
+            }
+        }
+        menuPlaylist?.let { playlist ->
+            PlaylistMenu(
+                playlist,
+                onDismiss = { menuPlaylist = null },
+                onEdit = { editPlaylist = playlist },
+                onDeleteRequest = { deletePlaylist = playlist },
+                onChangeCover = { coverPlaylist = playlist; pickCover() },
             )
+        }
+        editPlaylist?.let { playlist ->
+            PlaylistEditorDialog(initial = playlist, onDismiss = { editPlaylist = null }) { title, description, privacy ->
+                PlaylistActions.edit(playlist.name, title, description, privacy)
+            }
+        }
+        deletePlaylist?.let { playlist ->
+            DeletePlaylistDialog(playlist) {
+                deletePlaylist = null
+                if (requestedTarget.value == LIBRARY_PLAYLIST_PREFIX + playlist.name) onNavigate(null)
+            }
         }
     }
 }
@@ -7065,13 +7984,16 @@ private fun LibrarySectionTitle(text: String) {
     Text(text, color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 10.dp, bottom = 2.dp))
 }
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-private fun LibraryPlaylistRow(item: WindowsPlaylist, onClick: () -> Unit) {
+private fun LibraryPlaylistRow(item: WindowsPlaylist, onMore: (() -> Unit)? = null, onClick: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable(onClick = onClick).padding(vertical = 6.dp, horizontal = 4.dp),
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+            .then(if (onMore != null) Modifier.combinedClickable(onClick = onClick, onLongClick = onMore) else Modifier.clickable(onClick = onClick))
+            .padding(vertical = 6.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val art = item.tracks.firstNotNullOfOrNull { it.artworkUrl?.takeIf(String::isNotBlank) }
+        val art = item.coverUrl ?: item.tracks.firstNotNullOfOrNull { it.artworkUrl?.takeIf(String::isNotBlank) }
         if (art != null) {
             Artwork(art, Modifier.size(54.dp), RoundedCornerShape(8.dp))
         } else {
@@ -7082,10 +8004,15 @@ private fun LibraryPlaylistRow(item: WindowsPlaylist, onClick: () -> Unit) {
         Column(Modifier.padding(start = 12.dp).weight(1f)) {
             Text(item.name, color = Color.White, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
             Text(
-                if (item.browseId != null && item.tracks.isEmpty()) "YouTube Music playlist" else songCount(item.tracks.size),
-                color = SecondaryText, fontSize = 12.sp,
+                listOfNotNull(
+                    if (item.pinned) "Pinned" else null,
+                    if (item.browseId != null && item.tracks.isEmpty() && item.remoteCount == null) "Playlist" else songCount(item.songTotal),
+                    PlaylistPrivacy.of(item.privacy).label.takeIf { item.browseId != null || item.privacy != "PRIVATE" },
+                ).joinToString(" • "),
+                color = SecondaryText, fontSize = 12.sp, maxLines = 1,
             )
         }
+        if (onMore != null) IconButton(onClick = onMore) { Icon(Icons.Default.MoreVert, "Playlist options", tint = SecondaryText) }
     }
 }
 
@@ -7549,6 +8476,8 @@ private fun SearchTrackMenu(
     onShare: () -> Unit,
     onAddToLibrary: () -> Unit,
     onPin: () -> Unit,
+    /** The song is saved (in Liked). */
+    inLibrary: Boolean = false,
     onDownload: () -> Unit,
     onViewArtist: () -> Unit,
     onDetails: () -> Unit,
@@ -7572,7 +8501,7 @@ private fun SearchTrackMenu(
             IosMenuRow("Details", LineIcons.Info, onDetails)
         }
         IosMenuGroup {
-            IosMenuRow("Add to library", LineIcons.Plus, onAddToLibrary)
+            IosMenuRow(if (inLibrary) "Remove from library" else "Add to library", if (inLibrary) LineIcons.HeartFill else LineIcons.Plus, onAddToLibrary, subtitle = if (inLibrary) "Saved in Liked" else "Saves it to Liked")
             if (!isGuest) IosMenuRow("Add to queue", LineIcons.AddToList, onPlayNext, subtitle = "After the songs already requested")
             IosMenuRow(if (isPinned) "Unpin from speed dial" else "Pin to speed dial", LineIcons.Pin, onPin)
         }
@@ -7672,7 +8601,7 @@ private fun CatalogPage(
                 CatalogPageData(destination.title, destination.kind, tracks = fallbackTracks)
             }
         }
-        val loaded = if (isArtistPage) {
+        val fetched = if (isArtistPage) {
             // Keeps trying (1 s, 2 s, 4 s... up to 15 s apart) while the page is
             // open; an artist that is still not found after a few tries gets
             // the empty page as before.
@@ -7694,6 +8623,11 @@ private fun CatalogPage(
             it.printStackTrace()
             CatalogPageData(destination.title, destination.kind)
         }
+        // A playlist of the Library whose page brought no picture shows the Library's cover.
+        val loaded = if (destination.kind.equals("Playlist", true) && fetched.artworkUrl.isNullOrBlank()) {
+            (PlaylistCovers.of(destination.browseId) ?: fetched.tracks.firstNotNullOfOrNull { it.artworkUrl?.takeIf(String::isNotBlank) })
+                ?.let { fetched.copy(artworkUrl = it) } ?: fetched
+        } else fetched
         // A refresh that came back empty keeps the page already shown.
         if (previousPage != null && loaded.tracks.isEmpty() && loaded.shelves.isEmpty() && loaded.albums.isEmpty()) {
             refreshing = false
@@ -7841,7 +8775,7 @@ private fun CatalogPage(
     }
 
     if (destination.kind != "Artist" && !compact) {
-        val albumListState = rememberLazyListState()
+        val albumListState = remember(destination) { androidx.compose.foundation.lazy.LazyListState() }
         PullToRefreshBox(
             refreshing = refreshing,
             onRefresh = refreshPage,
@@ -7850,7 +8784,7 @@ private fun CatalogPage(
             topInset = 64.dp,
         ) {
             loaded.artworkUrl?.let { url ->
-                val catalogBgModel = LocalMusicBridge.parseLocalArtworkFile(url) ?: url.lowResBlurThumbnailUrl()
+                val catalogBgModel = LocalMusicBridge.parseLocalArtworkFile(url)?.imageModel ?: url.lowResBlurThumbnailUrl()
                 AsyncImage(
                     model = catalogBgModel,
                     contentDescription = null,
@@ -7966,7 +8900,9 @@ private fun CatalogPage(
     androidx.compose.runtime.CompositionLocalProvider(
         LocalArtworkLoading provides if (destination.kind == "Artist") ArtworkLoadingStyle.Persistent else ArtworkLoadingStyle.Default,
     ) {
-    val catalogListState = rememberLazyListState()
+    // Each page starts at its top (a remembered position of another album was put back,
+    // so a new album opened half way down).
+    val catalogListState = remember(destination) { androidx.compose.foundation.lazy.LazyListState() }
     PullToRefreshBox(
         refreshing = refreshing,
         onRefresh = refreshPage,
@@ -7981,7 +8917,7 @@ private fun CatalogPage(
         // the player and lyrics pages.
         if (compact && destination.kind != "Artist") PlayerAmbientBackground(loaded.artworkUrl)
         // iPhone: the list is recorded for the liquid glass of the back and ⋯ buttons over it.
-        val headerBackdrop = if (compact && AppPlatform.isIos) rememberGlassBackdrop() else null
+        val headerBackdrop = if (compact) rememberGlassBackdrop() else null
         LazyColumn(
             Modifier.fillMaxSize().glassBackdropSource(headerBackdrop).pageScrollbar(catalogListState)
                 // Artist pages scroll by click-and-drag too, like the home page.
@@ -8311,7 +9247,7 @@ private fun CatalogPage(
         if (compact) {
             // iPhone: the artwork runs on under the status bar, shaded there; the buttons stay below it.
             StatusBarScrim(Modifier.align(Alignment.TopCenter))
-            if (AppPlatform.isIos) {
+            if (headerBackdrop != null) {
                 LiquidGlassCircleButton(
                     Icons.Default.ArrowBack, "Back", onBack,
                     Modifier.align(Alignment.TopStart).padding(top = statusBarRoom(true)).padding(16.dp),
@@ -8322,7 +9258,7 @@ private fun CatalogPage(
             }
             // Album / playlist: its menu (play, save to library, share...) at the top right.
             if (isCollectionPage) {
-                if (AppPlatform.isIos) {
+                if (headerBackdrop != null) {
                     LiquidGlassCircleButton(
                         Icons.Default.MoreHoriz, "More", { showPageMenu = true },
                         Modifier.align(Alignment.TopEnd).padding(top = statusBarRoom(true)).padding(16.dp),
@@ -8418,7 +9354,7 @@ private fun ArtistShelfPage(
             it.isBlank() || it.startsWith("Unknown", true) || it.equals(destination.title, true)
         }
         val shelfListState = rememberLazyListState()
-        val headerBackdrop = if (compact && AppPlatform.isIos) rememberGlassBackdrop() else null
+        val headerBackdrop = if (compact) rememberGlassBackdrop() else null
         LazyColumn(
             Modifier.fillMaxSize().glassBackdropSource(headerBackdrop).pageScrollbar(shelfListState).dragVertically(shelfListState),
             state = shelfListState,
@@ -8466,7 +9402,7 @@ private fun ArtistShelfPage(
         }
         if (compact) {
             StatusBarScrim(Modifier.align(Alignment.TopCenter))
-            if (AppPlatform.isIos) {
+            if (headerBackdrop != null) {
                 LiquidGlassCircleButton(
                     Icons.Default.ArrowBack, "Back", onBack,
                     Modifier.align(Alignment.TopStart).padding(top = statusBarRoom(true)).padding(16.dp),
@@ -8491,8 +9427,9 @@ private fun TrackCard(track: Track, width: Dp, onClick: (Track) -> Unit) {
 
 internal fun resolveArtworkModel(url: String?, highQuality: Boolean = false): Any? {
     if (url.isNullOrBlank()) return null
+    // A local picture (a local song's cover): as the image loader reads files.
     val localFile = LocalMusicBridge.parseLocalArtworkFile(url)
-    if (localFile != null) return localFile
+    if (localFile != null) return localFile.imageModel
     return if (highQuality) url.highQualityArtworkUrl() else url
 }
 
@@ -8749,7 +9686,7 @@ private fun String.lowResBlurThumbnailUrl(): String {
 @Composable
 private fun PlayerAmbientBackground(artworkUrl: String?, modifier: Modifier = Modifier.fillMaxSize()) {
     val model = remember(artworkUrl) {
-        artworkUrl?.let { url -> LocalMusicBridge.parseLocalArtworkFile(url) ?: url.lowResBlurThumbnailUrl() }
+        artworkUrl?.let { url -> LocalMusicBridge.parseLocalArtworkFile(url)?.imageModel ?: url.lowResBlurThumbnailUrl() }
     }
     AmbientArtworkBackground(model, Background, modifier)
 }
@@ -8758,16 +9695,27 @@ private fun PlayerAmbientBackground(artworkUrl: String?, modifier: Modifier = Mo
 /** Reads the playback position in its own small scope (see playbackPositionState). */
 @Composable
 private fun PlaybackPositionScope(position: androidx.compose.runtime.State<Long>, content: @Composable (Long) -> Unit) {
-    content(position.value)
+    content(controlsPosition(position.value))
 }
+
+/**
+ * The position the seek bars and times show. Linux in the background
+ * ([MainWindowActivity.isLite]): whole seconds, so they move once a second and the
+ * window (blurs, glass and all) is drawn again once a second, not several times.
+ */
+@Composable
+private fun controlsPosition(positionMs: Long): Long =
+    if (MainWindowActivity.isLite) positionMs - positionMs % 1_000L else positionMs
 
 /**
  * The playback position (several updates a second) read in this small scope only, so
  * just the seek bar, time or lyrics inside recompose with it, not the page around them.
+ * [coarse]: seek bars and times (see [controlsPosition]); lyrics read it exactly.
  */
 @Composable
-private fun PositionRead(position: () -> Long, content: @Composable (Long) -> Unit) {
-    content(position())
+private fun PositionRead(position: () -> Long, coarse: Boolean = true, content: @Composable (Long) -> Unit) {
+    val positionMs = position()
+    content(if (coarse) controlsPosition(positionMs) else positionMs)
 }
 
 /** The lyric lines at the playback position: the active group, worked out for the lines only (see [PositionRead]). */
@@ -8792,6 +9740,24 @@ private fun LyricsAtPosition(
             }
         }
     }
+    if (AppPlatform.isLinux) {
+        // Linux in the background: tells the playback clock when these lyrics next change
+        // (a line starts or ends), so the position is sent then and not several times a
+        // second (see MainWindowActivity.LiteClock).
+        val boundaries = remember(lyricGroups) {
+            lyricGroups.flatMap { group -> group.lines.flatMap { listOfNotNull(it.startMs, it.endMs) } }
+                .distinct().sorted().toLongArray()
+        }
+        val nextMs = remember(boundaries, lyricsPositionMs) {
+            boundaries.firstOrNull { it > lyricsPositionMs } ?: Long.MAX_VALUE
+        }
+        val owner = remember { Any() }
+        SideEffect {
+            val clock = MainWindowActivity.LiteClock
+            clock.setLyricsNext(owner, if (nextMs == Long.MAX_VALUE) nextMs else clock.mainRawMs + (nextMs - lyricsPositionMs))
+        }
+        DisposableEffect(owner) { onDispose { MainWindowActivity.LiteClock.clearLyricsNext(owner) } }
+    }
     content(currentGroupIndex, lyricsPositionMs)
 }
 
@@ -8812,29 +9778,46 @@ private fun MiniPlayer(
     onOpenCatalog: ((String, String, String?, String?) -> Unit)? = null,
     /** Portrait leaves the queue button out (the player page has its own queue). */
     showQueueButton: Boolean = true,
+    /** Liquid Glass Material (landscape): the page under it, for its glass. */
+    glassBackdrop: GlassBackdrop? = null,
     onOpenPlayer: () -> Unit,
 ) {
     if (track == null) return
     // Settings > Appearance: the shape (pill or rounded box) and the artwork's
     // colour behind it change with a short animation.
     val roundedShape = com.recordlabs.desktop.data.AppSettings.miniPlayerShape.value == "rounded"
-    val cornerPercent by androidx.compose.animation.core.animateIntAsState(if (roundedShape) 22 else 50, tween(380), label = "mini-player-corners")
-    val artworkCorner by androidx.compose.animation.core.animateIntAsState(if (roundedShape) 22 else 50, tween(380), label = "mini-player-art-corners")
-    val miniShape = RoundedCornerShape(cornerPercent)
+    // One smooth float for the corners (an Int percent stepped a whole percent per frame,
+    // and the glass jumped between its two radii): the clip, the border and the glass
+    // all follow the same value, so the edge stays clean both ways.
+    val cornerFraction by animateFloatAsState(if (roundedShape) 0.22f else 0.5f, tween(380, easing = androidx.compose.animation.core.FastOutSlowInEasing), label = "mini-player-corners")
+    // (RoundedCornerShape(Float) would be pixels, and its percent is an Int.)
+    val miniShape = RoundedCornerShape(FractionCornerSize(cornerFraction))
+    val artworkShape = RoundedCornerShape(FractionCornerSize(cornerFraction))
+    var miniHeightPx by remember { mutableStateOf(0) }
+    val glassRadius = with(LocalDensity.current) { (miniHeightPx * cornerFraction).toDp() }
     val colourAlpha by animateFloatAsState(if (com.recordlabs.desktop.data.AppSettings.flatMiniPlayer) 0f else 0.35f, tween(450), label = "mini-player-colour")
     Box(
         Modifier
             .fillMaxWidth()
             // Drag it up to open the player, as well as a click.
             .swipeUpToOpen(onOpenPlayer)
-            .shadow(16.dp, miniShape)
-            .clip(miniShape)
-            .background(SurfaceColor.copy(alpha = 0.88f))
-            .border(1.dp, Color.White.copy(alpha = 0.18f), miniShape)
+            .onSizeChanged { miniHeightPx = minOf(it.width, it.height) }
+            .then(
+                if (glassBackdrop != null) Modifier
+                    // Liquid glass, as the portrait dock (no shadow, no solid fill).
+                    .liquidGlassInteractive(glassBackdrop, cornerRadius = if (miniHeightPx > 0) glassRadius else null)
+                    .clip(miniShape)
+                    .border(0.8.dp, Color.White.copy(alpha = 0.16f), miniShape)
+                else Modifier
+                    .shadow(16.dp, miniShape)
+                    .clip(miniShape)
+                    .background(SurfaceColor.copy(alpha = 0.88f))
+                    .border(1.dp, Color.White.copy(alpha = 0.18f), miniShape)
+            )
             .clickable(onClick = onOpenPlayer),
     ) {
         // The Flat styles leave out the artwork's colour behind the mini player.
-        if (colourAlpha > 0.005f) track.artworkUrl?.let { url ->
+        if (colourAlpha > 0.005f && glassBackdrop == null) track.artworkUrl?.let { url ->
             AsyncImage(
                 model = resolveArtworkModel(url) ?: url,
                 contentDescription = null,
@@ -8851,7 +9834,7 @@ private fun MiniPlayer(
             Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Artwork(track.artworkUrl, Modifier.size(52.dp), RoundedCornerShape(artworkCorner))
+            Artwork(track.artworkUrl, Modifier.size(52.dp), artworkShape)
             Column(Modifier.padding(start = 14.dp).weight(1f)) {
                 TrackTitleText(track, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, marquee = true)
                 if (notice != null) Text(notice, color = Color.White.copy(alpha = 0.80f), fontSize = 13.sp, maxLines = 1)
@@ -8870,7 +9853,7 @@ private fun MiniPlayer(
                 if (isLoading) {
                     CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
                 } else {
-                    Icon(if (isPlaying) Heroicons.PauseSolid else Heroicons.PlaySolid, "Play or pause", tint = Color.White)
+                    Icon(if (isPlaying) Heroicons.PauseSolid else Heroicons.PlaySolid, "Play or pause", tint = playPauseTint())
                 }
             }
             BouncyIconButton(onClick = onNext, keyPulse = PlaybackKeyAction.Next) {
@@ -8891,6 +9874,12 @@ private fun MiniPlayer(
     }
 }
 
+
+/** A corner of [fraction] of the shape's short side (0.5: a pill), as a smooth float. */
+private data class FractionCornerSize(private val fraction: Float) : androidx.compose.foundation.shape.CornerSize {
+    override fun toPx(shapeSize: androidx.compose.ui.geometry.Size, density: androidx.compose.ui.unit.Density): Float =
+        shapeSize.minDimension * fraction.coerceIn(0f, 0.5f)
+}
 
 @Composable
 internal fun PlayerPage(
@@ -9114,7 +10103,7 @@ internal fun PlayerPage(
                             // page) fill the room between the artwork and the title. Under a wide
                             // video there is more room: the next lines show too.
                             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = if (wideVideo) Alignment.TopStart else Alignment.BottomStart) {
-                                PositionRead(positionMs) { pos ->
+                                PositionRead(positionMs, coarse = false) { pos ->
                                     PortraitLyricsPreview(
                                         track = track,
                                         positionMs = pos,
@@ -9127,8 +10116,9 @@ internal fun PlayerPage(
                                         // (iPhone: room for two whole rows of a long line.)
                                         else Modifier.fillMaxWidth().height(if (AppPlatform.isIos) 124.dp else 100.dp).padding(bottom = if (AppPlatform.isIos) 10.dp else 16.dp),
                                         showNextLines = wideVideo,
-                                        // iPhone: the lyrics here only show; a tap opens the lyrics page.
-                                        onOpen = if (AppPlatform.isIos) onLyrics else null,
+                                        // Every platform (as on the iPhone): the lyrics here only show; a
+                                        // tap opens the lyrics page.
+                                        onOpen = onLyrics,
                                     )
                                 }
                             }
@@ -9292,6 +10282,7 @@ internal fun PlayerPage(
                     lyricsActive = false,
                     onLyrics = { onLyrics() },
                     onClose = { closeQueueThen(onBack) },
+                    leftCovered = isQueueVisible,
                 )
             }
         }
@@ -9304,7 +10295,6 @@ internal fun PlayerPage(
             onRemove = onQueueRemove,
             onClose = { onQueueVisibilityChanged(false) },
             asPopup = false,
-
         )
     }
 
@@ -9327,6 +10317,7 @@ internal fun PlayerPage(
             onViewArtist = { showMenu = false; onViewArtist() },
             onViewAlbum = { showMenu = false; onViewAlbum() },
             onToggleLibrary = { onToggleLiked(); showMenu = false },
+            inLibrary = isLiked,
             onDownload = { onDownload(); showMenu = false },
             onListenTogether = { onListenTogether(); showMenu = false },
             onDetails = { showMenu = false; showDetails = true },
@@ -9359,6 +10350,8 @@ private fun PlayerMenuBottomSheet(
     onDownload: () -> Unit,
     onListenTogether: () -> Unit,
     onDetails: () -> Unit,
+    /** The song is saved (in Liked): the row removes it again, and says so. */
+    inLibrary: Boolean = false,
 ) {
     val roomConnection by WindowsListenTogetherClient.connection.collectAsState()
     val isRoomHost by WindowsListenTogetherClient.isHost.collectAsState()
@@ -9371,7 +10364,9 @@ private fun PlayerMenuBottomSheet(
             if (roomConnection == ListenTogetherConnection.InRoom && !isRoomHost) {
                 IosMenuRow("Suggest to host", LineIcons.PlayNext, { WindowsListenTogetherClient.suggestTrack(track); onDismiss() })
             }
-            IosMenuRow("Add to library", LineIcons.Plus, onToggleLibrary)
+            // "Add to library" saves the song to Liked (Library > Liked, and Songs); on a
+            // saved song the same row takes it out again, and says so (it said "Add" both ways).
+            IosMenuRow(if (inLibrary) "Remove from library" else "Add to library", if (inLibrary) LineIcons.HeartFill else LineIcons.Plus, onToggleLibrary, subtitle = if (inLibrary) "Saved in Liked" else "Saves it to Liked")
             IosMenuRow("Add to playlist…", LineIcons.AddToList, onAddToPlaylist)
         }
         IosMenuGroup {
@@ -9425,7 +10420,7 @@ private fun TrackDetailsDialog(track: Track, onDismiss: () -> Unit) {
                     }
                 }
                 Spacer(Modifier.height(16.dp))
-                Text("YouTube Music ID: ${track.id}", color = SecondaryText, fontSize = 11.sp)
+                Text("Song ID: ${track.id}", color = SecondaryText, fontSize = 11.sp)
                 Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.End) {
                     TextButton(onClick = onDismiss) { Text("Close") }
                 }
@@ -9626,23 +10621,112 @@ private fun LandscapePageCorners(
     onClose: () -> Unit = {},
     /** False hides every corner button (the lyrics page hides them after 3 s without input). */
     controlsVisible: Boolean = true,
+    /** The lyrics page's idle timer (pointer activity over the buttons keeps them shown). */
+    idle: IdleVisibility? = null,
+    /** The queue panel is open over the page's left side (the left buttons step aside). */
+    leftCovered: Boolean = false,
 ) {
+    // Liquid Glass Material: the buttons are drawn by the app over the player page (their
+    // glass reads the page, which then must not hold them); here only their place is kept.
+    if (liquidGlassOn) {
+        val token = remember { Any() }
+        val spec = PlayerCorners.Spec(token, isFullscreen, onToggleFullscreen, lyricsActive, onLyrics, onDevices, queueActive, onQueue, onClose, controlsVisible, idle, leftCovered)
+        androidx.compose.runtime.SideEffect { PlayerCorners.spec = spec }
+        androidx.compose.runtime.DisposableEffect(token) {
+            onDispose { if (PlayerCorners.spec?.token === token) PlayerCorners.spec = null }
+        }
+        Spacer(Modifier.fillMaxSize().onGloballyPositioned { if (PlayerCorners.spec?.token === token) PlayerCorners.bounds = it.boundsInWindow() })
+        return
+    }
+    LandscapePageCornerButtons(isFullscreen, onToggleFullscreen, lyricsActive, onLyrics, onDevices, queueActive, onQueue, onClose, controlsVisible, null, false)
+}
+
+/** The player pages' corner buttons drawn over the page (Liquid Glass Material). */
+private object PlayerCorners {
+    class Spec(
+        val token: Any,
+        val isFullscreen: Boolean,
+        val onToggleFullscreen: () -> Unit,
+        val lyricsActive: Boolean,
+        val onLyrics: () -> Unit,
+        val onDevices: (() -> Unit)?,
+        val queueActive: Boolean,
+        val onQueue: (() -> Unit)?,
+        val onClose: () -> Unit,
+        val controlsVisible: Boolean,
+        val idle: IdleVisibility?,
+        val leftCovered: Boolean,
+    )
+    var spec by mutableStateOf<Spec?>(null)
+    /** Where the page's corners are (window px). */
+    var bounds by mutableStateOf(androidx.compose.ui.geometry.Rect.Zero)
+}
+
+/** Draws [PlayerCorners] over the player page, in liquid glass over [backdrop]. */
+@Composable
+private fun PlayerCornersOverlay(backdrop: GlassBackdrop?, appOrigin: androidx.compose.ui.geometry.Offset) {
+    val spec = PlayerCorners.spec ?: return
+    val bounds = PlayerCorners.bounds
+    if (bounds.width <= 0f || bounds.height <= 0f) return
+    val density = LocalDensity.current
+    Box(
+        Modifier
+            .offset { IntOffset((bounds.left - appOrigin.x).roundToInt(), (bounds.top - appOrigin.y).roundToInt()) }
+            .size(with(density) { bounds.width.toDp() }, with(density) { bounds.height.toDp() }),
+    ) {
+        // (Nothing over the whole page takes the pointer: the lyrics under it stay usable.)
+        // The player page's lighter accent (drawn over the page, these buttons were outside
+        // it: a lit lyrics or translate icon in the artwork's own red on the red background).
+        PlayerPageAccentTheme {
+            LandscapePageCornerButtons(
+                spec.isFullscreen, spec.onToggleFullscreen, spec.lyricsActive, spec.onLyrics, spec.onDevices,
+                spec.queueActive, spec.onQueue, spec.onClose, spec.controlsVisible, backdrop, spec.leftCovered, spec.idle,
+            )
+        }
+    }
+}
+
+@Composable
+private fun LandscapePageCornerButtons(
+    isFullscreen: Boolean,
+    onToggleFullscreen: () -> Unit,
+    lyricsActive: Boolean,
+    onLyrics: () -> Unit,
+    onDevices: (() -> Unit)?,
+    queueActive: Boolean,
+    onQueue: (() -> Unit)?,
+    onClose: () -> Unit,
+    controlsVisible: Boolean,
+    /** Liquid Glass Material: the page under the buttons. */
+    glass: GlassBackdrop?,
+    /** The queue panel covers the left side (drawn over the page here, they would sit on it). */
+    leftCovered: Boolean,
+    /** The lyrics page's idle timer: the pointer over a button keeps them shown. */
+    idle: IdleVisibility? = null,
+) {
+    val activity = if (idle != null) Modifier.reportsActivity(idle) else Modifier
     val android = AppPlatform.isPhone
+    // Liquid glass: no fill or shadow, the glass itself (stretchy, lit by the finger or mouse).
+    val pillColor = if (glass != null) Color.Transparent else Color.White.copy(alpha = 0.12f)
+    val pillBorder = BorderStroke(if (glass != null) 0.8.dp else 1.dp, Color.White.copy(alpha = if (glass != null) 0.16f else 0.14f))
     Box(Modifier.fillMaxSize()) {
         // While the header is showing it has its own full-screen button; this
         // corner button comes back when the header hides.
         androidx.compose.animation.AnimatedVisibility(
+            // Shown with the queue open too: the page (and these buttons) moves right of the
+            // full-height queue panel.
             visible = !PlayerChrome.headerShown && controlsVisible,
             enter = androidx.compose.animation.fadeIn(tween(300)),
             exit = androidx.compose.animation.fadeOut(tween(200)),
-            modifier = Modifier.align(Alignment.TopStart).padding(start = 14.dp, top = 12.dp),
+            modifier = Modifier.align(Alignment.TopStart).padding(start = 14.dp, top = 12.dp).then(activity),
         ) {
             // Android: back (closes the page like the top pill) and full screen (hides the
             // status and navigation bars), in a pill like the lyrics | translate one.
             if (android) Surface(
                 shape = RoundedCornerShape(50),
-                color = Color.White.copy(alpha = 0.12f),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                color = pillColor,
+                border = pillBorder,
+                modifier = Modifier.liquidGlassInteractive(glass, clear = true),
             ) {
                 Row(Modifier.padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     BouncyIconButton(onClick = onClose) {
@@ -9658,6 +10742,13 @@ private fun LandscapePageCorners(
                         )
                     }
                 }
+            } else if (glass != null) Surface(
+                shape = CircleShape, color = pillColor, border = pillBorder,
+                modifier = Modifier.liquidGlassInteractive(glass, clear = true),
+            ) {
+                BouncyIconButton(onClick = onToggleFullscreen, modifier = Modifier.size(42.dp)) {
+                    Icon(if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen, "Toggle fullscreen", tint = Color.White)
+                }
             } else BouncyIconButton(onClick = onToggleFullscreen) {
                 Icon(if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen, "Toggle fullscreen", tint = Color.White)
             }
@@ -9668,37 +10759,44 @@ private fun LandscapePageCorners(
             visible = !PlayerChrome.headerShown && controlsVisible,
             enter = androidx.compose.animation.fadeIn(tween(300)),
             exit = androidx.compose.animation.fadeOut(tween(200)),
-            modifier = Modifier.align(Alignment.TopEnd).padding(end = 19.dp, top = 17.dp),
+            modifier = Modifier.align(Alignment.TopEnd).padding(end = 19.dp, top = 17.dp).then(activity),
         ) {
             Surface(
                 shape = CircleShape,
-                color = Color.White.copy(alpha = 0.12f),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                color = pillColor,
+                border = pillBorder,
+                modifier = Modifier.liquidGlassInteractive(glass, clear = true),
             ) {
                 BouncyIconButton(onClick = { PlayerHeaderRequest.request() }, modifier = Modifier.size(38.dp)) {
                     Icon(Icons.Default.Search, "Search", tint = Color.White, modifier = Modifier.size(20.dp))
                 }
             }
         }
-        // Lyrics translation, in the bottom-left corner (every platform).
-        androidx.compose.animation.AnimatedVisibility(
+        // Lyrics translation, in the bottom-left corner (Android: in the pill, right of
+        // the lyrics button).
+        if (!AppPlatform.isAndroid) androidx.compose.animation.AnimatedVisibility(
             visible = controlsVisible,
             enter = androidx.compose.animation.fadeIn(tween(300)),
             exit = androidx.compose.animation.fadeOut(tween(300)),
-            modifier = Modifier.align(Alignment.BottomStart).padding(start = 24.dp, bottom = 22.dp),
+            modifier = Modifier.align(Alignment.BottomStart).padding(start = 24.dp, bottom = 22.dp).then(activity),
         ) {
-            LyricsTranslationButton(buttonSize = 40.dp, iconSize = 21.dp)
+            LyricsTranslationButton(
+                modifier = Modifier.liquidGlassInteractive(glass, clear = true),
+                buttonSize = 40.dp, iconSize = 21.dp,
+                backing = if (glass != null) Color.Transparent else Color.White.copy(alpha = 0.12f),
+            )
         }
         androidx.compose.animation.AnimatedVisibility(
             visible = controlsVisible,
             enter = androidx.compose.animation.fadeIn(tween(300)),
             exit = androidx.compose.animation.fadeOut(tween(300)),
-            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 24.dp, bottom = 22.dp),
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 24.dp, bottom = 22.dp).then(activity),
         ) {
         Surface(
             shape = RoundedCornerShape(50),
-            color = Color.White.copy(alpha = 0.12f),
-            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+            color = pillColor,
+            border = pillBorder,
+            modifier = Modifier.liquidGlassInteractive(glass, clear = true),
         ) {
             Row(Modifier.padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 val divider: @Composable () -> Unit = {
@@ -9713,7 +10811,20 @@ private fun LandscapePageCorners(
                 BouncyIconButton(onClick = onLyrics) {
                     Icon(appPainter("lyrics_icon.png"), "Lyrics", tint = if (lyricsActive) MaterialTheme.colors.primary else Color.White, modifier = Modifier.size(22.dp))
                 }
-                // Floating lyrics (desktop). Translation moved to the bottom-left corner.
+                // Android: lyrics translation next to the lyrics button.
+                if (AppPlatform.isAndroid) {
+                    divider()
+                    val translating = LyricsTranslationSettings.enabled
+                    BouncyIconButton(onClick = { LyricsTranslationSettings.toggle() }) {
+                        Icon(
+                            Icons.Default.Translate,
+                            if (translating) "Turn off lyrics translation" else "Translate lyrics",
+                            tint = if (translating) MaterialTheme.colors.primary else Color.White,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+                // Floating lyrics (desktop). Translation is in the bottom-left corner there.
                 if (!android) {
                     divider()
                     BouncyIconButton(onClick = { FloatingLyricsState.togglePip() }) {
@@ -9752,24 +10863,17 @@ private fun PlaybackQueueDialog(
     closeButtonOnLeft: Boolean = false,
 ) {
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
-    val dragScrollScope = rememberCoroutineScope()
     val density = LocalDensity.current
     // Keep one stable visual list for the lifetime of the panel. Recreating
     // this state after every committed move discarded LazyColumn's placement
     // history, which is why ripple animation only worked on the first drag.
     var visualQueue by remember { mutableStateOf(queue) }
-    var draggedId by remember { mutableStateOf<String?>(null) }
-    var dragX by remember { mutableStateOf(0f) }
-    var dragY by remember { mutableStateOf(0f) }
-    var dragAxis by remember { mutableStateOf(0) } // 0 undecided, 1 vertical, 2 horizontal
-    var dragOrigin by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
-    var draggedSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
-    var panelCoordinates by remember { mutableStateOf<androidx.compose.ui.layout.LayoutCoordinates?>(null) }
-    var panelSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
-    val rowCenters = remember { androidx.compose.runtime.mutableStateMapOf<String, Float>() }
+    // Moving songs (see QueueReorder): the list's gesture, so a song dragged far up or
+    // down keeps moving while the list scrolls along.
+    val reorder = remember { QueueReorder() }
     val activeId = queue.getOrNull(activeIndex)?.id
-    LaunchedEffect(queue, draggedId) {
-        if (draggedId == null) visualQueue = queue
+    LaunchedEffect(queue, reorder.moving) {
+        if (!reorder.moving) visualQueue = queue
     }
     LaunchedEffect(visible, activeIndex) {
         if (visible && activeIndex in queue.indices) listState.scrollToItem(activeIndex)
@@ -9788,10 +10892,6 @@ private fun PlaybackQueueDialog(
                         verticalOffsetPx,
                     )
                 }
-                .onGloballyPositioned {
-                    panelCoordinates = it
-                    panelSize = it.size
-                },
         ) {
         Surface(
             modifier = Modifier.fillMaxSize().padding(8.dp)
@@ -9804,7 +10904,7 @@ private fun PlaybackQueueDialog(
                 // The Flat style leaves out the artwork's colour behind the queue (fading out).
                 val queueColourAlpha by animateFloatAsState(if (com.recordlabs.desktop.data.AppSettings.flatQueue) 0f else .42f, tween(450), label = "queue-colour")
                 if (queueColourAlpha > 0.005f) queue.getOrNull(activeIndex)?.artworkUrl?.let { url ->
-                    val queueBgModel = LocalMusicBridge.parseLocalArtworkFile(url) ?: url.lowResBlurThumbnailUrl()
+                    val queueBgModel = LocalMusicBridge.parseLocalArtworkFile(url)?.imageModel ?: url.lowResBlurThumbnailUrl()
                     AsyncImage(
                         model = queueBgModel,
                         contentDescription = null,
@@ -9827,8 +10927,32 @@ private fun PlaybackQueueDialog(
                         }
                     }
                 }
+                Box(Modifier.weight(1f)) {
                 LazyColumn(
-                    Modifier.weight(1f)
+                    Modifier.fillMaxSize()
+                        .queueReorder(
+                            state = listState,
+                            reorder = reorder,
+                            handleWidth = QueueHandleZone,
+                            handleEndInset = 12.dp,
+                            isMovable = { key ->
+                                val at = visualQueue.indexOfFirst { it.id == key }
+                                at >= 0 && at > visualQueue.indexOfFirst { it.id == activeId }
+                            },
+                            onReorder = { moved, target ->
+                                val from = visualQueue.indexOfFirst { it.id == moved }
+                                val to = visualQueue.indexOfFirst { it.id == target }
+                                if (from >= 0 && to >= 0 && from != to) {
+                                    visualQueue = visualQueue.toMutableList().apply { add(to, removeAt(from)) }
+                                }
+                            },
+                            onDrop = { moved ->
+                                val finalIndex = visualQueue.indexOfFirst { it.id == moved }
+                                if (finalIndex >= 0) onMove(moved as String, finalIndex)
+                            },
+                            onRemove = { removed -> onRemove(removed as String) },
+                            onCancel = { visualQueue = queue },
+                        )
                         .pageScrollbar(listState)
                         .queueScrollLock(listState) { visualQueue.indexOfFirst { it.id == activeId } }
                         .then(
@@ -9846,7 +10970,7 @@ private fun PlaybackQueueDialog(
                                     while (true) {
                                         val event = awaitPointerEvent(PointerEventPass.Initial)
                                         val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                        if (!change.pressed || draggedId != null) break
+                                        if (!change.pressed || reorder.pressed) break
                                         val delta = change.position - change.previousPosition
                                         if (!dragging) {
                                             totalX += delta.x
@@ -9860,157 +10984,47 @@ private fun PlaybackQueueDialog(
                             },
                         ),
                     state = listState,
+                    userScrollEnabled = !reorder.pressed,
                     // Room for the scroll bar, clear of the rows' drag handles.
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(end = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                 items(visualQueue, key = Track::id) { item ->
-                    val index = visualQueue.indexOfFirst { it.id == item.id }
-                    val isDragged = draggedId == item.id
-                    var rowPosition by remember(item.id) { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
-                    var rowSize by remember(item.id) { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
-                    var gestureAccepted by remember(item.id) { mutableStateOf(false) }
-                    var pendingX by remember(item.id) { mutableStateOf(0f) }
-                    var pendingY by remember(item.id) { mutableStateOf(0f) }
+                    // The moved song's place in the list (it is drawn over the list, see below).
+                    val isDragged = reorder.draggedKey == item.id
                     Row(
                         Modifier.fillMaxWidth().animateItem(
                             placementSpec = tween(
-                                durationMillis = 280,
+                                durationMillis = 220,
                                 easing = androidx.compose.animation.core.CubicBezierEasing(0.16f, 1f, 0.3f, 1f),
                             ),
                         ).clip(RoundedCornerShape(10.dp))
                             .graphicsLayer { alpha = if (isDragged) 0f else 1f }
-                            .onGloballyPositioned { coordinates ->
-                                rowSize = coordinates.size
-                                panelCoordinates?.takeIf { it.isAttached }?.let { panel ->
-                                    rowPosition = panel.localPositionOf(coordinates, androidx.compose.ui.geometry.Offset.Zero)
-                                    rowCenters[item.id] = rowPosition.y + coordinates.size.height / 2f
-                                }
-                            }
-                            .pointerInput(item.id) {
-                                fun resetDrag(resetOrder: Boolean) {
-                                    if (resetOrder) visualQueue = queue
-                                    gestureAccepted = false
-                                    pendingX = 0f
-                                    pendingY = 0f
-                                    draggedId = null
-                                    dragX = 0f
-                                    dragY = 0f
-                                    dragAxis = 0
-                                }
-                                awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                    val activeVisualIndex = visualQueue.indexOfFirst { it.id == activeId }
-                                    val itemVisualIndex = visualQueue.indexOfFirst { it.id == item.id }
-                                    // Only the handle at the row's right end moves (or, sideways,
-                                    // removes) a song. Anywhere else a drag scrolls the list and a
-                                    // tap plays the song.
-                                    if (itemVisualIndex <= activeVisualIndex || down.position.x < size.width - QueueHandleZone.toPx()) {
-                                        return@awaitEachGesture
-                                    }
-                                    // A fresh gesture always starts from neutral motion state,
-                                    // also when this same track has already moved.
-                                    gestureAccepted = true
-                                    dragX = 0f
-                                    dragY = 0f
-                                    dragAxis = 0
-                                    pendingX = 0f
-                                    pendingY = 0f
-                                    var released = false
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                        if (!change.pressed) {
-                                            released = true
-                                            break
-                                        }
-                                        val drag = change.position - change.previousPosition
-                                        // The handle's moves never reach the list (no scrolling while moving a song).
-                                        change.consume()
-                                        if (dragAxis == 0) {
-                                            pendingX += drag.x
-                                            pendingY += drag.y
-                                            if (kotlin.math.abs(pendingX) + kotlin.math.abs(pendingY) >= 12.dp.toPx()) {
-                                                dragAxis = if (kotlin.math.abs(pendingX) > kotlin.math.abs(pendingY)) 2 else 1
-                                                dragX = if (dragAxis == 2) pendingX else 0f
-                                                dragY = if (dragAxis == 1) pendingY else 0f
-                                                pendingX = 0f
-                                                pendingY = 0f
-                                                dragOrigin = rowPosition
-                                                draggedSize = rowSize
-                                                draggedId = item.id
-                                            }
-                                        } else if (dragAxis == 2) {
-                                            dragX += drag.x
-                                        } else {
-                                            dragY += drag.y
-                                        }
-                                        if (dragAxis == 1) {
-                                            val currentIndex = visualQueue.indexOfFirst { it.id == item.id }
-                                            val pointerCenter = dragOrigin.y + dragY + draggedSize.height / 2f
-                                            val edge = 84.dp.toPx()
-                                            when {
-                                                pointerCenter < edge -> dragScrollScope.launch { listState.scrollBy(-38f) }
-                                                pointerCenter > panelSize.height - edge -> dragScrollScope.launch { listState.scrollBy(38f) }
-                                            }
-                                            val firstMovable = (visualQueue.indexOfFirst { it.id == activeId } + 1).coerceAtLeast(0)
-                                            val target = visualQueue.indices
-                                                .filter { it >= firstMovable }
-                                                .minByOrNull { candidate ->
-                                                    kotlin.math.abs((rowCenters[visualQueue[candidate].id] ?: Float.MAX_VALUE) - pointerCenter)
-                                                }
-                                            if (currentIndex >= firstMovable && target != null && target != currentIndex) {
-                                                visualQueue = visualQueue.toMutableList().apply { add(target, removeAt(currentIndex)) }
-                                            }
-                                        }
-                                    }
-                                    if (!released || dragAxis == 0) {
-                                        // Cancelled, or only a tap on the handle (that plays the song).
-                                        resetDrag(resetOrder = true)
-                                        return@awaitEachGesture
-                                    }
-                                    val finalIndex = visualQueue.indexOfFirst { it.id == item.id }
-                                    if (dragAxis == 2 && kotlin.math.abs(dragX) >= 96.dp.toPx()) {
-                                        onRemove(item.id)
-                                    } else if (dragAxis == 1 && finalIndex >= 0) {
-                                        onMove(item.id, finalIndex)
-                                    }
-                                    resetDrag(resetOrder = dragAxis == 2 && kotlin.math.abs(dragX) < 96.dp.toPx())
-                                }
-                            }
-                            .clickable(enabled = draggedId == null) {
+                            .clickable(enabled = !reorder.moving) {
                                 queue.indexOfFirst { it.id == item.id }.takeIf { it >= 0 }?.let(onSelect)
                             }.padding(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) { QueueTrackRowContent(item, activeId == item.id) }
                 }
             }
-            }
-            }
-        }
-        val draggedTrack = draggedId?.let { id -> visualQueue.firstOrNull { it.id == id } }
-        if (draggedTrack != null && draggedSize.width > 0 && draggedSize.height > 0) {
-            Surface(
-                modifier = Modifier
-                    .offset {
-                        IntOffset(
-                            (dragOrigin.x + dragX).roundToInt(),
-                            (dragOrigin.y + dragY).roundToInt(),
-                        )
+                QueueReorderGhost(reorder) { key ->
+                    val moved = visualQueue.firstOrNull { it.id == key }
+                    if (moved != null) Surface(
+                        modifier = Modifier.fillMaxSize().shadow(26.dp, RoundedCornerShape(12.dp)),
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xF22B2D33),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = .24f)),
+                    ) {
+                        Row(
+                            Modifier.fillMaxSize().padding(10.dp).graphicsLayer {
+                                alpha = if (reorder.axis == 2) (1f - kotlin.math.abs(reorder.dragX) / 340f).coerceIn(.35f, 1f) else 1f
+                            },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) { QueueTrackRowContent(moved, false) }
                     }
-                    .width(with(density) { draggedSize.width.toDp() })
-                    .height(with(density) { draggedSize.height.toDp() })
-                    .shadow(26.dp, RoundedCornerShape(12.dp)),
-                shape = RoundedCornerShape(12.dp),
-                color = Color(0xF22B2D33),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = .24f)),
-            ) {
-                Row(
-                    Modifier.fillMaxSize().padding(10.dp).graphicsLayer {
-                        alpha = if (dragAxis == 2) (1f - kotlin.math.abs(dragX) / 340f).coerceIn(.35f, 1f) else 1f
-                    },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) { QueueTrackRowContent(draggedTrack, false) }
+                }
+                }
+            }
             }
         }
         // Drag the panel's inner edge to make the queue narrower (or wide again).
@@ -10216,7 +11230,14 @@ internal fun LyricsPage(
         value = emptyMap()
         if (!translationEnabled || lyricGroups.isEmpty()) return@produceState
         val texts = lyricGroups.flatMap { it.lines }.map(::lyricPlainText)
-        value = WindowsLyricsTranslator.translate(texts, translationTarget).orEmpty()
+        // Tried again a few times when no service answered (switched on in the middle of a
+        // song on a phone's network, the translation never came until the next song).
+        for (wait in longArrayOf(0L, 2_000L, 5_000L, 10_000L)) {
+            if (wait > 0L) kotlinx.coroutines.delay(wait)
+            val translated = WindowsLyricsTranslator.translate(texts, translationTarget) ?: continue
+            value = translated
+            break
+        }
     }
     // Positive offset delays the lyric; negative offset advances it. Worked out where
     // the lines are drawn (see [LyricsAtPosition]), not here: the whole page used to
@@ -10298,19 +11319,55 @@ internal fun LyricsPage(
                 val shortPortrait = containerHeight < 640.dp
                 // How tall the controls are, for the empty space they leave when hidden.
                 var controlsHeightPx by remember { mutableStateOf(0) }
+                // Once hidden, the controls come back only with a tap (click) on the lyrics where
+                // they were; that tap does not also land on the lyric line that slid into their
+                // place. A scroll there is the lyrics' own and leaves them hidden, and Sync
+                // (which sits in that room) is pressed at once without bringing them back.
+                // While they show, any touch, click, mouse movement or scroll keeps them up.
+                // Every platform alike (computers brought them back on any mouse movement,
+                // which moved Sync away under the pointer).
+                val revealBottomRoom = if (shortPortrait) 12.dp else if (AppPlatform.isIos) 14.dp else 30.dp
+                var pageOriginInWindow by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+                val queueShownNow by androidx.compose.runtime.rememberUpdatedState(isQueueVisible)
                 Box(
-                    Modifier.fillMaxSize().pointerInput(Unit) {
+                    Modifier.fillMaxSize()
+                        .onGloballyPositioned { pageOriginInWindow = it.positionInWindow() }
+                        .pointerInput(Unit) {
+                        val initial = androidx.compose.ui.input.pointer.PointerEventPass.Initial
                         awaitPointerEventScope {
                             while (true) {
-                                awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
-                                interactionTick++
+                                val event = awaitPointerEvent(initial)
+                                if (controlsVisible || queueShownNow) {
+                                    interactionTick++
+                                    continue
+                                }
+                                val down = event.changes.firstOrNull { it.pressed && !it.previousPressed } ?: continue
+                                val areaTop = size.height - controlsHeightPx - revealBottomRoom.toPx()
+                                if (controlsHeightPx <= 0 || down.position.y < areaTop) continue
+                                if (LyricsSyncButton.windowBounds?.contains(down.position + pageOriginInWindow) == true) continue
+                                var moved = false
+                                while (true) {
+                                    val next = awaitPointerEvent(initial)
+                                    val change = next.changes.firstOrNull { it.id == down.id } ?: break
+                                    if ((change.position - down.position).getDistance() > viewConfiguration.touchSlop) moved = true
+                                    if (!change.pressed) {
+                                        // Sync's own press (it got the touch): left to it.
+                                        val onSync = LyricsSyncButton.lastDownUptimeMs == down.uptimeMillis
+                                        if (!onSync && !moved && change.uptimeMillis - down.uptimeMillis < viewConfiguration.longPressTimeoutMillis) {
+                                            change.consume()
+                                            interactionTick++
+                                        }
+                                        break
+                                    }
+                                }
                             }
                         }
                     },
                 ) {
                     androidx.compose.animation.Crossfade(isQueueVisible, animationSpec = tween(260), label = "lyrics-portrait-queue") { queueOpen ->
                         // iPhone: a little higher (the status bar's room is already kept above).
-                        Column(Modifier.fillMaxSize().padding(start = 24.dp, end = 24.dp, top = if (AppPlatform.isIos) 40.dp else 52.dp, bottom = if (shortPortrait) 12.dp else if (AppPlatform.isIos) 14.dp else 30.dp)) {
+                        // Every platform as the iPhone: the title and the lyrics close together.
+                        Column(Modifier.fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 40.dp, bottom = if (shortPortrait) 12.dp else if (AppPlatform.isIos) 14.dp else 30.dp)) {
                             if (queueOpen) {
                                 PortraitQueuePanel(
                                     track = track,
@@ -10340,7 +11397,7 @@ internal fun LyricsPage(
                                     val linesModifier = Modifier.weight(1f)
                                     LyricsAtPosition(lyricsPosition, lyricsOffsetMs, lyricGroups) { currentGroupIndex, lyricsPositionMs ->
                                         LyricsLines(
-                                            lyricGroups, currentGroupIndex, lyricsPositionMs, isPlaying && !isLoading, linesModifier, rawLyrics == null, lyricsError, lyricsProvider, lyricsSeek, portraitTextSize, pronunciationEnabled, anchorFraction = if (AppPlatform.isIos) 0.02f else 0.06f,
+                                            lyricGroups, currentGroupIndex, lyricsPositionMs, isPlaying && !isLoading, linesModifier, rawLyrics == null, lyricsError, lyricsProvider, lyricsSeek, portraitTextSize, pronunciationEnabled, anchorFraction = 0.02f,
                                             onRefetch = { rawLyrics = null; manualSelectionGeneration++; refreshGeneration++ },
                                             onSearchLyrics = { showLyricsSearch = true },
                                         )
@@ -10381,18 +11438,6 @@ internal fun LyricsPage(
                                 }
                             }
                         }
-                    }
-                    // iPhone: with the controls hidden, a tap where they were brings them back
-                    // (it no longer lands on the lyric line that slid into their place).
-                    if (AppPlatform.isIos && !controlsVisible && !isQueueVisible && controlsHeightPx > 0) {
-                        val bottomRoom = if (shortPortrait) 12.dp else 14.dp
-                        Box(
-                            Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .height(with(LocalDensity.current) { controlsHeightPx.toDp() } + bottomRoom)
-                                .pointerInput(Unit) { detectTapGestures { interactionTick++ } },
-                        )
                     }
                 }
             } else {
@@ -10535,6 +11580,8 @@ internal fun LyricsPage(
                     onLyrics = { onBack() },
                     onClose = { closeQueueThen(onClose) },
                     controlsVisible = cornerControls.visible,
+                    idle = cornerControls,
+                    leftCovered = isQueueVisible,
                 )
                 }
             }
@@ -10548,7 +11595,6 @@ internal fun LyricsPage(
         onRemove = onQueueRemove,
         onClose = { onQueueVisibilityChanged(false) },
             asPopup = false,
-
     )
     }
 
@@ -11228,7 +12274,7 @@ private fun LyricsSearchDialog(track: Track, onDismiss: () -> Unit, onSelect: (L
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
-                                    Text(candidate.provider, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(lyricsProviderLabel(candidate.provider), color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                                     Text(
                                         "Result ${results.take(index + 1).count { it.provider == candidate.provider }}" + if (synced) " · Synced" else "",
                                         color = Color.White.copy(alpha = .5f),
@@ -11460,7 +12506,7 @@ private fun PlaylistPickerDialog(
                             Spacer(Modifier.width(12.dp))
                             Column {
                                 Text(playlist.name)
-                                Text("${playlist.tracks.size} tracks", color = SecondaryText, fontSize = 12.sp)
+                                Text(songCount(playlist.songTotal), color = SecondaryText, fontSize = 12.sp)
                             }
                         }
                     }
@@ -11523,11 +12569,15 @@ private fun LyricsLines(
     /** A preview (the player's lyrics): no scrolling; a tap anywhere calls this (opens the lyrics page). */
     onTap: (() -> Unit)? = null,
 ) {
-    var manualBrowseOverride by remember { mutableStateOf(false) }
+    // Browsing the lyrics by hand (every platform, as the iPhone): they stay where they were
+    // left, a Sync button takes them back to the song (it no longer pulled them back by
+    // itself, at the next line or after a few seconds). A new song starts in sync.
+    var manualBrowseOverride by remember(groups) { mutableStateOf(false) }
     val latestOnTap by androidx.compose.runtime.rememberUpdatedState(onTap)
     // While the main window is minimized the lyrics stand still at the last
-    // position shown (the music plays on) and catch up when it is back.
-    val windowShown = MainWindowActivity.isShown
+    // position shown (the music plays on) and catch up when it is back. (In the
+    // background on another screen they keep moving; only the pictures pause.)
+    val windowShown = MainWindowActivity.isOnScreen
     val heldPosition = remember(groups) { longArrayOf(positionMs, activeGroupIndex.toLong()) }
     if (windowShown) {
         heldPosition[0] = positionMs
@@ -11568,11 +12618,14 @@ private fun LyricsLines(
         earliestStillSinging ?: latest ?: mainIndices.firstOrNull() ?: 0
     }
 
-    val itemHeights = remember(groups, textSize) { androidx.compose.runtime.mutableStateMapOf<Int, Int>() }
+    // Not cleared when the text size changes (the size slider): every line's height went
+    // back to a guess at each step of the slider, the lines jumped and were briefly gone.
+    // The heights of the last size stand in until the lines are measured again.
+    val itemHeights = remember(groups) { androidx.compose.runtime.mutableStateMapOf<Int, Int>() }
     var userManualOffset by remember(groups) { mutableStateOf(0f) }
     // iPhone: browsing the lyrics by hand, as in Apple Music: the list follows the finger,
     // glides on after a flick, and goes back to the song a few seconds after the last touch.
-    val iosBrowse = AppPlatform.isIos
+    val iosBrowse = true
     val lyricsScope = rememberCoroutineScope()
     var lastManualAt by remember { mutableStateOf(0L) }
     var flingJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
@@ -11582,31 +12635,31 @@ private fun LyricsLines(
     val latestScrollTarget by androidx.compose.runtime.rememberUpdatedState(scrollTargetIndex)
     var frozenTarget by remember { mutableStateOf(-1) }
     val layoutTargetIndex = if (iosBrowse && manualBrowseOverride && frozenTarget >= 0) frozenTarget else scrollTargetIndex
-    if (iosBrowse) LaunchedEffect(manualBrowseOverride, lastManualAt) {
-        if (!manualBrowseOverride) return@LaunchedEffect
-        kotlinx.coroutines.delay(3_200L)
+    // The mouse wheel glides there too (it jumped a step at a time).
+    val wheel = remember { floatArrayOf(0f, 0f) } // [target, 1 while gliding]
+    // Back to the song: the lines take their places on their springs as the list returns.
+    fun syncLyrics() {
         flingJob?.cancel()
-        val start = userManualOffset
-        val animation = androidx.compose.animation.core.Animatable(start)
-        animation.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 140f)) { userManualOffset = value }
-        userManualOffset = 0f
+        wheel[1] = 0f
         manualBrowseOverride = false
-    }
-    if (!iosBrowse) LaunchedEffect(scrollTargetIndex) {
-        if (manualBrowseOverride) {
-            val start = userManualOffset
-            val animation = androidx.compose.animation.core.Animatable(start)
-            animation.animateTo(
-                0f,
-                tween((kotlin.math.abs(start) / 4f).toInt().coerceIn(200, 600), easing = androidx.compose.animation.core.FastOutSlowInEasing),
-            ) { userManualOffset = value }
+        frozenTarget = -1
+        flingJob = lyricsScope.launch {
+            val animation = androidx.compose.animation.core.Animatable(userManualOffset)
+            animation.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 160f)) { userManualOffset = value }
             userManualOffset = 0f
-            manualBrowseOverride = false
         }
     }
+    val lyricsGlass = rememberGlassBackdrop(onDemand = true)
+    // A line tapped while browsing: the song goes there and the lyrics follow it again.
+    val seekAndSync: (Long) -> Unit = { ms ->
+        if (manualBrowseOverride) syncLyrics()
+        onSeek(ms)
+    }
 
+    Box(modifier) {
     BoxWithConstraints(
-        modifier
+        Modifier.fillMaxSize()
+            .glassBackdropSource(lyricsGlass)
             .clipToBounds()
             .graphicsLayer { alpha = 0.99f }
             .drawWithContent {
@@ -11628,9 +12681,19 @@ private fun LyricsLines(
             .onPointerEvent(PointerEventType.Scroll) { event ->
                 val change = event.changes.firstOrNull() ?: return@onPointerEvent
                 val delta = change.scrollDelta.y
-                if (delta != 0f) {
+                if (delta != 0f && latestOnTap == null) {
+                    if (!manualBrowseOverride) frozenTarget = latestScrollTarget
                     manualBrowseOverride = true
-                    userManualOffset -= delta * 42f
+                    flingJob?.cancel()
+                    val limit = manualExtent[0]
+                    val from = if (wheel[1] > 0f) wheel[0] else userManualOffset
+                    wheel[0] = (from - delta * 56f).let { if (limit > 0f) it.coerceIn(-limit, limit) else it }
+                    wheel[1] = 1f
+                    flingJob = lyricsScope.launch {
+                        val glide = androidx.compose.animation.core.Animatable(userManualOffset)
+                        glide.animateTo(wheel[0], spring(dampingRatio = 1f, stiffness = 320f)) { userManualOffset = value }
+                        wheel[1] = 0f
+                    }
                     change.consume()
                 }
             }
@@ -11642,6 +12705,7 @@ private fun LyricsLines(
                     detectVerticalDragGestures(
                         onDragStart = {
                             flingJob?.cancel()
+                            wheel[1] = 0f
                             tracker.resetTracking()
                             if (!manualBrowseOverride) frozenTarget = latestScrollTarget
                             manualBrowseOverride = true
@@ -11701,8 +12765,8 @@ private fun LyricsLines(
             val density = LocalDensity.current
             val anchorY = constraints.maxHeight * anchorFraction
             val fallbackHeight = with(density) { (textSize * 1.85f).dp.toPx() }
-            // Lines sit a little closer together in portrait (iPhone: closer still, as Apple Music).
-            val gapPx = with(density) { (if (anchorFraction < 0.3f) (if (AppPlatform.isIos) 4.dp else 12.dp) else 22.dp).toPx() }
+            // Lines sit closer together in portrait, on every platform as on the iPhone (Apple Music).
+            val gapPx = with(density) { (if (anchorFraction < 0.3f) 4.dp else 22.dp).toPx() }
             val indicatorHeightPx = with(density) { 72.dp.toPx() }
             val firstVocalStart = groups.firstOrNull { group -> group.lines.any { !it.isBackground } }?.startMs
             val introGapActive = firstVocalStart != null && firstVocalStart > 4_000L &&
@@ -11798,7 +12862,7 @@ private fun LyricsLines(
             }
             val providerOffset by animateFloatAsState(
                 targetValue = providerTarget,
-                animationSpec = tween(550, easing = androidx.compose.animation.core.CubicBezierEasing(0.16f, 1f, 0.3f, 1f)),
+                animationSpec = if (MainWindowActivity.isLite) androidx.compose.animation.core.snap() else tween(550, easing = androidx.compose.animation.core.CubicBezierEasing(0.16f, 1f, 0.3f, 1f)),
                 label = "lyrics-provider-position",
             )
             // Portrait keeps the active line close to the top: at the start of the song the
@@ -11810,11 +12874,11 @@ private fun LyricsLines(
                 targetValue = if (!onlyActiveLine && (activeGapAfter == -1 || (positions[0] ?: 0f) >= -1f)) {
                     (labelTopMarginPx - providerTarget).coerceAtLeast(0f)
                 } else 0f,
-                animationSpec = tween(550, easing = androidx.compose.animation.core.CubicBezierEasing(0.16f, 1f, 0.3f, 1f)),
+                animationSpec = if (MainWindowActivity.isLite) androidx.compose.animation.core.snap() else tween(550, easing = androidx.compose.animation.core.CubicBezierEasing(0.16f, 1f, 0.3f, 1f)),
                 label = "lyrics-start-shift",
             )
             Text(
-                text = if (provider.isBlank()) "Lyrics" else "Lyrics from $provider",
+                text = if (provider.isBlank()) "Lyrics" else "Lyrics from ${lyricsProviderLabel(provider)}",
                 color = Color.White.copy(alpha = 0.52f),
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Medium,
@@ -11862,6 +12926,12 @@ private fun LyricsLines(
                                 moving.snapTo(targetOffset)
                                 return@LaunchedEffect
                             }
+                            if (MainWindowActivity.isLite) {
+                                // Linux in the background: the lines take their places at once
+                                // (one frame; each frame redraws the whole window).
+                                moving.snapTo(targetOffset)
+                                return@LaunchedEffect
+                            }
                             kotlinx.coroutines.delay((follow * 42L).coerceAtMost(320L))
                             moving.animateTo(targetOffset, spring(dampingRatio = 0.86f, stiffness = 150f))
                         }
@@ -11869,7 +12939,8 @@ private fun LyricsLines(
                     } else {
                         animateFloatAsState(
                             targetValue = targetOffset,
-                            animationSpec = tween(
+                            // Off screen; in the background (lite) it simply takes its place.
+                            animationSpec = if (MainWindowActivity.isLite) androidx.compose.animation.core.snap() else tween(
                                 durationMillis = 550,
                                 delayMillis = (distance * 18).coerceAtMost(110),
                                 easing = androidx.compose.animation.core.CubicBezierEasing(0.16f, 1f, 0.3f, 1f),
@@ -11880,7 +12951,7 @@ private fun LyricsLines(
                     val animatedOffset by animatedOffsetState
                     val soloAlpha by animateFloatAsState(
                         if (!onlyActiveLine || index == scrollTargetIndex) 1f else 0f,
-                        tween(380),
+                        if (MainWindowActivity.isLite) androidx.compose.animation.core.snap() else tween(380),
                         label = "lyric-solo-$index",
                     )
                     // Portrait: lines already sung fade out as they scroll away above the
@@ -11891,7 +12962,8 @@ private fun LyricsLines(
                         (index < scrollTargetIndex || beforeWaitingNote)
                     val pastAlpha by animateFloatAsState(
                         if (pastHidden) 0f else 1f,
-                        if (pastHidden) tween(700, easing = androidx.compose.animation.core.LinearOutSlowInEasing) else tween(260),
+                        if (MainWindowActivity.isLite) androidx.compose.animation.core.snap()
+                        else if (pastHidden) tween(700, easing = androidx.compose.animation.core.LinearOutSlowInEasing) else tween(260),
                         label = "lyric-past-$index",
                     )
                 // This must occupy the whole lyric pane. Without fillMaxWidth,
@@ -11973,6 +13045,10 @@ private fun LyricsLines(
                         val lineTransitionDelay = (
                             distance * 18 + if (lineIsActive) 110 else 0
                         ).coerceAtMost(180)
+                        // Linux in the background (MainWindowActivity.isLite): a line draws
+                        // nothing from the position (no swept light), so it is not handed the
+                        // position at all and is left alone until it is lit or dimmed.
+                        val linePositionMs = if (MainWindowActivity.isLite) line.startMs else displayPositionMs
                         if (line.isBackground) {
                             // Keep the row measured while it fades. Animating
                             // its layout height restarted every surrounding
@@ -11991,14 +13067,14 @@ private fun LyricsLines(
                                 Modifier.fillMaxWidth().graphicsLayer { alpha = backgroundPresence },
                             ) {
                                 TimedLyricText(
-                                    line, lineIsActive, displayPositionMs, isPlaying, textSize, alignment,
-                                    onSeek, depthAlpha, depthBlur, lineTransitionDelay, pronunciationEnabled,
+                                    line, lineIsActive, linePositionMs, isPlaying, textSize, alignment,
+                                    seekAndSync, depthAlpha, depthBlur, lineTransitionDelay, pronunciationEnabled,
                                 )
     }
 } else {
                             TimedLyricText(
-                                line, lineIsActive, displayPositionMs, isPlaying, textSize, alignment,
-                                onSeek, depthAlpha, depthBlur, lineTransitionDelay, pronunciationEnabled,
+                                line, lineIsActive, linePositionMs, isPlaying, textSize, alignment,
+                                seekAndSync, depthAlpha, depthBlur, lineTransitionDelay, pronunciationEnabled,
                             )
     }
 }
@@ -12007,6 +13083,50 @@ private fun LyricsLines(
         }
     }
 }
+    // Back to the song after browsing by hand: liquid glass (Settings > Appearance >
+    // Liquid Glass Material), else as the lyrics and picture-in-picture buttons.
+    androidx.compose.animation.AnimatedVisibility(
+        visible = manualBrowseOverride && onTap == null && !onlyActiveLine && groups.isNotEmpty(),
+        enter = fadeIn(tween(220)) + androidx.compose.animation.scaleIn(tween(260), initialScale = 0.85f),
+        exit = fadeOut(tween(180)) + androidx.compose.animation.scaleOut(tween(180), targetScale = 0.9f),
+        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp),
+    ) {
+        // A touch area 10 dp round the pill (phones take a touch near a small button as
+        // its own): all of it is Sync's, so with the lyrics page's controls hidden a press
+        // there syncs and never brings the controls back (LyricsSyncButton).
+        val syncPress = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+        DisposableEffect(Unit) { onDispose { LyricsSyncButton.windowBounds = null } }
+        Box(
+            Modifier
+                .onGloballyPositioned { LyricsSyncButton.windowBounds = it.boundsInWindow() }
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        LyricsSyncButton.lastDownUptimeMs = down.uptimeMillis
+                    }
+                }
+                .clickable(syncPress, indication = null) { syncLyrics() }
+                .padding(10.dp),
+        ) {
+        Surface(
+            shape = RoundedCornerShape(50),
+            color = if (lyricsGlass != null) Color.Transparent else Color.White.copy(alpha = 0.12f),
+            border = BorderStroke(if (lyricsGlass != null) 0.8.dp else 1.dp, Color.White.copy(alpha = if (lyricsGlass != null) 0.16f else 0.14f)),
+            modifier = Modifier.liquidGlassInteractive(lyricsGlass, clear = true),
+        ) {
+            Row(
+                Modifier.clip(RoundedCornerShape(50))
+                    .clickable { syncLyrics() }.padding(horizontal = 16.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Icon(Icons.Default.Sync, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                Text("Sync", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        }
+    }
+    }
 }
 
 @Composable
@@ -12052,12 +13172,21 @@ private fun smoothPlaybackClock(
         if (!isPlaying || !animate) return@LaunchedEffect
         // At most ~60 updates a second: on 120/144 Hz screens every frame recomposed the
         // sung line (twice the work for no visible difference in the word fill).
+        // The desktop also asks for no more frames than that: waiting for every frame
+        // (even without using it) had the whole window drawn again at the screen's own
+        // rate, 144 times a second on a 144 Hz laptop, the blurred lines and all.
+        val desktop = AppPlatform.isWindows || AppPlatform.isLinux
         var lastTick = 0L
-        while (true) withFrameNanos { frameNanos ->
-            if (frameNanos - lastTick >= 15_000_000L) {
-                lastTick = frameNanos
-                frameTick++
+        while (true) {
+            withFrameNanos { frameNanos ->
+                if (frameNanos - lastTick >= 15_000_000L) {
+                    lastTick = frameNanos
+                    frameTick++
+                }
             }
+            // The next frame after 10 ms: every frame on a 60 Hz screen, about 60 to 72 a
+            // second on faster ones.
+            if (desktop) kotlinx.coroutines.delay(10)
         }
     }
     @Suppress("UNUSED_EXPRESSION")
@@ -12087,10 +13216,17 @@ private fun TimedLyricText(
     pronunciationEnabled: Boolean,
 ) {
     val plain = lyricPlainText(line)
+    // Linux in the background (MainWindowActivity.isLite): no light swept word by word,
+    // no magnified letters, no glow and no depth blur; the lit line is simply white, as
+    // lyrics without word timing. Back as before once the window is used again.
+    val lite = MainWindowActivity.isLite
+    val wordTimed = line.words.isNotEmpty() && !lite
     val transitionEasing = androidx.compose.animation.core.CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
+    // In the background (lite) the changes are short and start together: fewer frames.
     val activeEmphasis by animateFloatAsState(
         targetValue = if (isActive) 1f else 0f,
-        animationSpec = tween(
+        // In the background (lite) a line simply changes: one frame, not a fade of many.
+        animationSpec = if (lite) androidx.compose.animation.core.snap() else tween(
             durationMillis = if (isActive) 350 else 550,
             delayMillis = if (isActive) transitionDelayMillis else 0,
             easing = transitionEasing,
@@ -12103,21 +13239,23 @@ private fun TimedLyricText(
         // Held still after a seek until the sound really plays (see LyricsClockHold).
         isPlaying = isPlaying && !LyricsClockHold.holding,
         // Also while the line fades out, so a held word eases back smoothly.
-        animate = (isActive || activeEmphasis > 0.001f) && line.words.isNotEmpty(),
+        animate = (isActive || activeEmphasis > 0.001f) && wordTimed,
     )
-    val targetVisualSize = if (isActive) textSize * 1.1f else textSize
-    val visualSize by animateFloatAsState(
-        targetValue = targetVisualSize,
-        animationSpec = tween(
+    // Only the line becoming active (or not) is animated; the text size itself follows the
+    // size slider at once (it was eased over 450 ms, behind the layout made at the new size).
+    val activeGrowth by animateFloatAsState(
+        targetValue = if (isActive) 1f else 0f,
+        animationSpec = if (lite) androidx.compose.animation.core.snap() else tween(
             durationMillis = 450,
             delayMillis = if (isActive) transitionDelayMillis else 0,
             easing = transitionEasing,
         ),
         label = "lyric-scale",
     )
+    val visualSize = textSize * (1f + 0.1f * activeGrowth)
     val renderedAlpha by animateFloatAsState(
         targetValue = depthAlpha,
-        animationSpec = tween(
+        animationSpec = if (lite) androidx.compose.animation.core.snap() else tween(
             durationMillis = 550,
             delayMillis = if (isActive) transitionDelayMillis else 0,
             easing = transitionEasing,
@@ -12130,10 +13268,32 @@ private fun TimedLyricText(
     val visualScale = (visualSize / layoutSize).coerceAtMost(1f)
     
     val romanized = remember(plain) { WindowsRomanizer.romanize(plain) }
+    // Pronunciation word by word, under each word (Apple Music): a row of room under
+    // every row of the line, and a word whose reading is wider gets the room it needs.
+    val romanWords = remember(plain, pronunciationEnabled) { if (pronunciationEnabled) WindowsRomanizer.romanizeWords(plain) else null }
+    val romanFontSize = (layoutSize * .46f).coerceAtLeast(12f)
+    val romanLines = rememberRomanWordLines(plain, romanWords, layoutSize, romanFontSize)
+    val mainLineHeight = if (romanLines != null) (layoutSize * 1.42f + romanFontSize * 1.25f).sp else (layoutSize * 1.42f).sp
+    val mainLineStyle = if (romanLines != null) androidx.compose.material.LocalTextStyle.current.merge(
+        androidx.compose.ui.text.TextStyle(
+            lineHeightStyle = androidx.compose.ui.text.style.LineHeightStyle(
+                // The letters at the top of each row, the room for the reading under them
+                // (on the last row too).
+                alignment = androidx.compose.ui.text.style.LineHeightStyle.Alignment.Top,
+                trim = androidx.compose.ui.text.style.LineHeightStyle.Trim.None,
+            ),
+        ),
+    ) else androidx.compose.material.LocalTextStyle.current
+    fun spaced(builder: androidx.compose.ui.text.AnnotatedString.Builder) {
+        romanLines?.spacing?.forEach { (index, spacing) -> builder.addStyle(androidx.compose.ui.text.SpanStyle(letterSpacing = spacing), index, index + 1) }
+    }
+    val spacedPlain = remember(plain, romanLines) {
+        androidx.compose.ui.text.buildAnnotatedString { append(plain); spaced(this) }
+    }
     
     var textLayoutResult by remember { mutableStateOf<androidx.compose.ui.text.TextLayoutResult?>(null) }
     
-    val globalSweep: Float = if ((isActive || activeEmphasis > 0.001f) && line.words.isNotEmpty()) run {
+    val globalSweep: Float = if ((isActive || activeEmphasis > 0.001f) && wordTimed) run {
         var cursor = 0
         var previousStartMs = Long.MIN_VALUE
         line.words.forEachIndexed { index, word ->
@@ -12174,7 +13334,7 @@ private fun TimedLyricText(
             if (layout == null || groups == null) null else floatingLineGeometry(groups, layout, line, plain)
         }
     }
-    val floatingWords: List<FloatingWordFrame>? = if (activeEmphasis <= 0.001f || line.words.isEmpty()) null else
+    val floatingWords: List<FloatingWordFrame>? = if (activeEmphasis <= 0.001f || !wordTimed) null else
         floatingGeometry.value?.let { geometry -> floatingWordFrames(geometry, smoothPositionMs, globalSweep, activeEmphasis, fontPx) }
 
     Column(
@@ -12185,7 +13345,7 @@ private fun TimedLyricText(
             // floating letters, whose glow reaches past it), but left out where it shows
             // nothing: a line faded out completely was still blurred on every frame.
             .graphicsLayer {
-                val blurPx = if (LyricDepthBlur.enabled && renderedAlpha > 0.004f) depthBlur.dp.toPx() else 0f
+                val blurPx = if (LyricDepthBlur.enabled && !lite && renderedAlpha > 0.004f) depthBlur.dp.toPx() else 0f
                 renderEffect = if (blurPx > 0f) {
                     androidx.compose.ui.graphics.BlurEffect(
                         blurPx,
@@ -12235,7 +13395,8 @@ private fun TimedLyricText(
             Text(
                 text = androidx.compose.ui.text.buildAnnotatedString {
                     append(plain)
-                    if (activeEmphasis > 0.001f && floatingWords == null) {
+                    spaced(this)
+                    if (activeEmphasis > 0.001f && floatingWords == null && !lite) {
                         if (line.words.isNotEmpty()) {
                             val sweepIndex = globalSweep.toInt().coerceIn(0, maxOf(0, plain.length - 1))
                             val sweepRem = globalSweep - sweepIndex
@@ -12275,7 +13436,8 @@ private fun TimedLyricText(
                 },
                 color = Color.White.copy(alpha = 0.40f - 0.22f * activeEmphasis),
                 fontSize = layoutSize.sp,
-                lineHeight = (layoutSize * 1.42f).sp,
+                lineHeight = mainLineHeight,
+                style = mainLineStyle,
                 fontWeight = FontWeight.Bold,
                 fontFamily = AppFonts.lyrics,
                 fontStyle = androidx.compose.ui.text.font.FontStyle.Normal,
@@ -12287,12 +13449,13 @@ private fun TimedLyricText(
             
             // Active Swept Text (Pure white text, perfectly masked, NO shadow so nothing gets clipped)
             if (activeEmphasis > 0.001f && floatingWords == null) {
-                if (line.words.isEmpty()) {
+                if (!wordTimed) {
                     Text(
-                        text = plain,
+                        text = spacedPlain,
                         color = Color.White.copy(alpha = activeEmphasis),
                         fontSize = layoutSize.sp,
-                        lineHeight = (layoutSize * 1.42f).sp,
+                        lineHeight = mainLineHeight,
+                        style = mainLineStyle,
                         fontWeight = FontWeight.Bold,
                         fontFamily = AppFonts.lyrics,
                         fontStyle = androidx.compose.ui.text.font.FontStyle.Normal,
@@ -12301,10 +13464,11 @@ private fun TimedLyricText(
                     )
                 } else {
                     Text(
-                        text = plain,
+                        text = spacedPlain,
                         color = Color.White.copy(alpha = activeEmphasis),
                         fontSize = layoutSize.sp,
-                        lineHeight = (layoutSize * 1.42f).sp,
+                        lineHeight = mainLineHeight,
+                        style = mainLineStyle,
                         fontWeight = FontWeight.Bold,
                         fontFamily = AppFonts.lyrics,
                         fontStyle = androidx.compose.ui.text.font.FontStyle.Normal,
@@ -12373,15 +13537,41 @@ private fun TimedLyricText(
                     )
                 }
             }
+            romanLines?.let { roman ->
+                val romanAlpha = .30f + activeEmphasis * .42f
+                Spacer(
+                    Modifier
+                        .matchParentSize()
+                        .clearAndSetSemantics {}
+                        .drawBehind {
+                            val layout = textLayoutResult ?: return@drawBehind
+                            val gap = layoutSize.sp.toPx() * 0.30f
+                            roman.words.forEach { word ->
+                                if (word.start >= layout.layoutInput.text.length) return@forEach
+                                val row = layout.getLineForOffset(word.start)
+                                val first = layout.getBoundingBox(word.start)
+                                val last = layout.getBoundingBox((word.end - 1).coerceAtLeast(word.start))
+                                val sameRow = layout.getLineForOffset(word.end - 1) == row
+                                val wordLeft = minOf(first.left, if (sameRow) last.left else first.left)
+                                val wordRight = if (sameRow) maxOf(first.right, last.right) else first.right
+                                val width = word.layout.size.width.toFloat()
+                                // Centred under a wider word, else from where the word starts.
+                                val x = if (width < wordRight - wordLeft) wordLeft + (wordRight - wordLeft - width) / 2f else wordLeft
+                                val y = layout.getLineBaseline(row) + gap
+                                drawText(word.layout, color = Color.White.copy(alpha = romanAlpha), topLeft = androidx.compose.ui.geometry.Offset(x, y))
+                            }
+                        },
+                )
+            }
             floatingWords?.let { words ->
                 // The line is read out once, from the text underneath.
                 // Each letter is drawn once into an image that is then only moved and
                 // scaled, so it glides smoothly instead of snapping from pixel to pixel.
                 val letterMeasurer = androidx.compose.ui.text.rememberTextMeasurer(cacheSize = 0)
-                val letterStyle = androidx.compose.material.LocalTextStyle.current.merge(
+                val letterStyle = mainLineStyle.merge(
                     androidx.compose.ui.text.TextStyle(
                         fontSize = layoutSize.sp,
-                        lineHeight = (layoutSize * 1.42f).sp,
+                        lineHeight = mainLineHeight,
                         fontWeight = FontWeight.Bold,
                         fontFamily = AppFonts.lyrics,
                         fontStyle = androidx.compose.ui.text.font.FontStyle.Normal,
@@ -12423,7 +13613,7 @@ private fun TimedLyricText(
             }
         }
         
-        if (pronunciationEnabled) romanized?.let { pronunciation ->
+        if (pronunciationEnabled && romanLines == null) romanized?.let { pronunciation ->
             Text(
                 text = pronunciation,
                 color = Color.White.copy(alpha = .30f + activeEmphasis * .42f),
@@ -12459,6 +13649,53 @@ private fun TimedLyricText(
                 modifier = Modifier.fillMaxWidth().padding(top = 3.dp),
             )
         }
+    }
+}
+
+/** The readings of a line's words, laid out, and the room each word needs (see [TimedLyricText]). */
+private class RomanWordLines(
+    val words: List<RomanWordLine>,
+    /** The text index of a word's last letter, and the space added after it. */
+    val spacing: List<Pair<Int, androidx.compose.ui.unit.TextUnit>>,
+)
+
+private class RomanWordLine(val start: Int, val end: Int, val layout: androidx.compose.ui.text.TextLayoutResult)
+
+@Composable
+private fun rememberRomanWordLines(
+    plain: String,
+    words: List<com.recordlabs.desktop.data.RomanWord>?,
+    layoutSize: Float,
+    romanFontSize: Float,
+): RomanWordLines? {
+    if (words.isNullOrEmpty()) return null
+    val measurer = androidx.compose.ui.text.rememberTextMeasurer(cacheSize = 0)
+    val density = LocalDensity.current
+    val baseStyle = androidx.compose.material.LocalTextStyle.current
+    return remember(plain, words, layoutSize, romanFontSize, density) {
+        val romanStyle = baseStyle.merge(
+            androidx.compose.ui.text.TextStyle(fontSize = romanFontSize.sp, fontWeight = FontWeight.Bold, fontFamily = AppFonts.lyrics),
+        )
+        val wordStyle = baseStyle.merge(
+            androidx.compose.ui.text.TextStyle(fontSize = layoutSize.sp, fontWeight = FontWeight.Bold, fontFamily = AppFonts.lyrics),
+        )
+        val gapPx = with(density) { (romanFontSize * 0.45f).sp.toPx() }
+        val pxPerSp = with(density) { 1.sp.toPx() }.coerceAtLeast(0.1f)
+        val spacing = ArrayList<Pair<Int, androidx.compose.ui.unit.TextUnit>>()
+        val lines = words.mapNotNull { word ->
+            if (word.start < 0 || word.end > plain.length || word.start >= word.end) return@mapNotNull null
+            val layout = measurer.measure(word.latin, romanStyle, softWrap = false, maxLines = 1)
+            val wordWidth = measurer.measure(plain.substring(word.start, word.end), wordStyle, softWrap = false, maxLines = 1).size.width
+            val missing = layout.size.width + gapPx - wordWidth
+            // Spread over the word's letters, so it stays together.
+            if (missing > 0.5f) {
+                val letters = word.end - word.start
+                val each = (missing / letters / pxPerSp).sp
+                for (index in word.start until word.end) spacing += index to each
+            }
+            RomanWordLine(word.start, word.end, layout)
+        }
+        if (lines.isEmpty()) null else RomanWordLines(lines, spacing)
     }
 }
 
@@ -12531,16 +13768,22 @@ internal fun BouncyIconButton(
             }
         }
     }
+    // Only the icon sinks: the button keeps its full size to click on (a shrinking
+    // button let a mouse click near its edge, inside its highlight, miss it).
     IconButton(
         onClick = onClick,
-        modifier = modifier.graphicsLayer {
-            scaleX = scale.value
-            scaleY = scale.value
-        },
+        modifier = modifier,
         enabled = enabled,
         interactionSource = interactionSource,
-        content = content,
-    )
+    ) {
+        Box(
+            Modifier.graphicsLayer {
+                scaleX = scale.value
+                scaleY = scale.value
+            },
+            contentAlignment = Alignment.Center,
+        ) { content() }
+    }
 }
 
 /**
@@ -12578,19 +13821,32 @@ internal fun GlassButton(
         else -> HeaderGlass
     }
     val shape = RoundedCornerShape(50)
+    // Inside a page with Liquid Glass Material (see InPageGlass): transparent liquid glass.
+    val inPageGlass = LocalInPageGlass.current
     Row(
         modifier
             .graphicsLayer {
                 scaleX = scale.value
                 scaleY = scale.value
                 alpha = if (enabled) 1f else 0.45f
+                // Faded without an offscreen layer: one cut the glass off at the button's
+                // edges while it was stretched (Listen Together's Join before a code is typed).
+                compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.ModulateAlpha
             }
             .heightIn(min = 40.dp)
-            .clip(shape)
-            .background(fill)
-            // The glass's light edge: brighter along the top, like light on a lens.
-            .background(Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.10f), Color.Transparent)))
-            .border(1.dp, Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.26f), Color.White.copy(alpha = 0.08f))), shape)
+            .then(
+                if (inPageGlass != null) Modifier
+                    .liquidGlassInteractive(inPageGlass, clear = true)
+                    .clip(shape)
+                    // The main button of a card a little lighter, still see-through.
+                    .background(if (tint != null) tint.copy(alpha = 0.22f) else if (prominent) Color.White.copy(alpha = 0.10f) else Color.Transparent)
+                else Modifier
+                    .clip(shape)
+                    .background(fill)
+                    // The glass's light edge: brighter along the top, like light on a lens.
+                    .background(Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.10f), Color.Transparent)))
+                    .border(1.dp, Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.26f), Color.White.copy(alpha = 0.08f))), shape)
+            )
             .clickable(
                 enabled = enabled,
                 interactionSource = interactionSource,
@@ -13268,7 +14524,8 @@ private fun LyricsIntervalIndicator(
         reportedPositionMs = positionMs,
         // Paused, stopped or still loading: the note stays where the song is.
         isPlaying = isPlaying && !LyricsClockHold.holding && !LyricsClockHold.loading,
-        animate = true,
+        // Linux in the background: it follows the position samples instead of every frame.
+        animate = !MainWindowActivity.isLite,
     )
     val progress = ((displayPositionMs - startMs).toFloat() / (endMs - startMs).coerceAtLeast(1L))
         .coerceIn(0f, 1f)
@@ -13445,7 +14702,7 @@ private fun String.isListingStatsText(): Boolean {
 
 /** The artist to open when an artist line is clicked: the track's artist, else the line's first name. */
 private fun artistNameForCatalog(track: Track, shown: String): String {
-    track.artist.trim().takeIf { it.isNotBlank() && it != "YouTube Music" && !it.isListingStatsText() }?.let { return it }
+    track.artist.trim().takeIf { it.isNotBlank() && !it.isPlaceholderArtist() && !it.isListingStatsText() }?.let { return it }
     return shown.split(" • ", "   ", " · ").map(String::trim)
         .firstOrNull { it.isNotBlank() && !it.isListingStatsText() } ?: shown
 }
@@ -13487,8 +14744,17 @@ fun TrackTitleText(
     val onOpenCatalog = LocalOpenCatalog.current.takeIf { currentTrackLinks().title }
     val onOpenTrackAlbum = LocalOpenTrackAlbum.current
     var hovered by remember { mutableStateOf(false) }
+    // A big title's line (the player and lyrics pages, 18-23sp) was the theme's 24sp:
+    // shorter than the letters, so a "p" or "g" lost its bottom where the line is clipped
+    // (the sideways scroll). The line is now as tall as the letters need.
+    val baseStyle = androidx.compose.material.LocalTextStyle.current
+    val roomyLine = if (fontSize.isSp) (fontSize.value * 1.34f).sp else androidx.compose.ui.unit.TextUnit.Unspecified
+    val titleStyle = if (roomyLine.isSp && (!baseStyle.lineHeight.isSp || baseStyle.lineHeight.value < roomyLine.value)) {
+        baseStyle.copy(lineHeight = roomyLine)
+    } else baseStyle
     Text(
         text = track.title,
+        style = titleStyle,
         color = color,
         fontSize = fontSize,
         fontWeight = fontWeight,
@@ -13565,3 +14831,26 @@ internal object AppImageLoader {
         }
     }
 }
+
+/** A header button or the search box in liquid glass over [backdrop] (unchanged when null). */
+@Composable
+private fun Modifier.headerGlass(backdrop: GlassBackdrop?): Modifier =
+    // Stretches when pulled and lights under the finger or mouse, as the dock.
+    liquidGlassInteractive(backdrop)
+
+
+/** A lyrics source as shown: the music service's own lyrics without its name. */
+internal fun lyricsProviderLabel(provider: String): String = if (provider.equals("YouTube Music", ignoreCase = true)) "the music service" else provider
+
+/** The Library playlists' covers by their account id, for their pages (see CatalogPage). */
+internal object PlaylistCovers {
+    @kotlin.concurrent.Volatile private var covers: Map<String, String> = emptyMap()
+
+    fun update(playlists: List<WindowsPlaylist>) {
+        val next = playlists.mapNotNull { p -> p.browseId?.let { id -> p.coverUrl?.let { id.removePrefix("VL") to it } } }.toMap()
+        if (next != covers) covers = next
+    }
+
+    fun of(browseId: String?): String? = browseId?.let { covers[it.removePrefix("VL")] }
+}
+

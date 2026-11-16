@@ -13,6 +13,11 @@ expect object AppPlatform {
     val dataRoot: File
     /** The app's cache folder. */
     val cacheRoot: File
+    /**
+     * Where diagnostic files go: the data folder, except on Android, where it is
+     * Android/data/<app>/files (readable from a computer with adb or over USB).
+     */
+    val diagnosticsRoot: File
     /** Name shown to other devices (Record Labs Connect). */
     val deviceName: String
     fun openUrl(url: String)

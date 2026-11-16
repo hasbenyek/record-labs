@@ -5,6 +5,8 @@ import kotlinx.coroutines.asCoroutineDispatcher
 
 actual fun currentTimeMillis(): Long = System.currentTimeMillis()
 
+actual fun localUtcOffsetMs(atMs: Long): Long = java.util.TimeZone.getDefault().getOffset(atMs).toLong()
+
 actual fun nanoTime(): Long = System.nanoTime()
 
 actual inline fun <T> locked(lock: Any, block: () -> T): T = synchronized(lock, block)
