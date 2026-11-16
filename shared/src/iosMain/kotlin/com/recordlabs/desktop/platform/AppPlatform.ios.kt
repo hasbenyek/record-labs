@@ -20,6 +20,7 @@ actual object AppPlatform {
 
     actual val dataRoot: File by lazy { File(folder(NSDocumentDirectory), "record-labs").also { it.mkdirs() } }
     actual val cacheRoot: File by lazy { File(folder(NSCachesDirectory), "record-labs").also { it.mkdirs() } }
+    actual val diagnosticsRoot: File get() = dataRoot
     actual val deviceName: String get() = UIDevice.currentDevice.name
 
     actual fun openUrl(url: String) {

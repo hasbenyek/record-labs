@@ -21,6 +21,9 @@ import platform.Foundation.NSLocale
 import platform.Foundation.NSProcessInfo
 import platform.Foundation.NSRecursiveLock
 import platform.Foundation.NSString
+import platform.Foundation.NSTimeZone
+import platform.Foundation.dateWithTimeIntervalSince1970
+import platform.Foundation.localTimeZone
 import platform.Foundation.currentLocale
 import platform.Foundation.decomposedStringWithCanonicalMapping
 import platform.Foundation.decomposedStringWithCompatibilityMapping
@@ -37,9 +40,7 @@ actual fun currentTimeMillis(): Long = (NSDate().timeIntervalSince1970 * 1000.0)
 
 /** How far the iPhone's time zone is ahead of UTC at [atMs] (summer time included). */
 actual fun localUtcOffsetMs(atMs: Long): Long =
-    platform.Foundation.NSTimeZone.localTimeZone.secondsFromGMTForDate(
-        platform.Foundation.NSDate.dateWithTimeIntervalSince1970(atMs / 1000.0),
-    ).toLong() * 1000L
+    NSTimeZone.localTimeZone.secondsFromGMTForDate(NSDate.dateWithTimeIntervalSince1970(atMs / 1000.0)).toLong() * 1000L
 
 actual fun nanoTime(): Long = (NSProcessInfo.processInfo.systemUptime * 1_000_000_000.0).toLong()
 

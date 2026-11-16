@@ -64,9 +64,9 @@ internal object MainWindowActivity {
         private var samplePlaying = false
 
         /** A lyrics view of the main window: its next change, as a raw playback position. */
-        fun setLyricsNext(owner: Any, rawMs: Long) { synchronized(lyricsNext) { lyricsNext[owner] = rawMs } }
-        fun clearLyricsNext(owner: Any) { synchronized(lyricsNext) { lyricsNext.remove(owner) } }
-        private fun lyricsNextMs(): Long = synchronized(lyricsNext) { lyricsNext.values.minOrNull() } ?: Long.MAX_VALUE
+        fun setLyricsNext(owner: Any, rawMs: Long) { locked(lyricsNext) { lyricsNext[owner] = rawMs } }
+        fun clearLyricsNext(owner: Any) { locked(lyricsNext) { lyricsNext.remove(owner) } }
+        private fun lyricsNextMs(): Long = locked(lyricsNext) { lyricsNext.values.minOrNull() } ?: Long.MAX_VALUE
 
         /**
          * Every playback sample: true when it is a seek (not where the last one would have

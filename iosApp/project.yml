@@ -16,6 +16,8 @@ targets:
     platform: iOS
     sources:
       - iosApp
+      # Shared with the Home screen widget (its buttons' intent, the App Group).
+      - Shared
       # The app's pictures and fonts (the desktop's src/main/resources), copied by
       # build-ipa.sh as the "AppAssets" folder. Not "resources": iOS reads a bundle
       # with a Resources folder as an old-style bundle and then finds no Info.plist
@@ -23,6 +25,16 @@ targets:
       - path: build/AppAssets
         type: folder
         buildPhase: resources
+    dependencies:
+      # The Home screen widget (embedded in the app's PlugIns folder).
+      - target: RecordLabsWidget
+    # The App Group shared with the widget (what it shows). build-ipa.sh signs the app
+    # ad hoc with this, so Sideloadly keeps it when it signs with your Apple ID.
+    entitlements:
+      path: iosApp/RecordLabs.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.recordlabs.ios
     info:
       path: iosApp/Info.plist
       properties:
@@ -50,10 +62,12 @@ targets:
           - audio
         # Recognize song listens for a moment to the music playing around.
         NSMicrophoneUsageDescription: Record Labs listens for a moment to recognize the song playing around you. The microphone is used only while it listens.
-        # Exported playlists (song lists, CSV) go to Files > On My iPhone > Record Labs.
-        UIFileSharingEnabled: true
-        LSSupportsOpeningDocumentsInPlace: true
         ITSAppUsesNonExemptEncryption: false
+        # The widget's buttons open the app with recordlabs://widget/<command>.
+        CFBundleURLTypes:
+          - CFBundleURLName: com.recordlabs.ios.widget
+            CFBundleURLSchemes:
+              - recordlabs
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.recordlabs.ios
@@ -66,6 +80,37 @@ targets:
         FRAMEWORK_SEARCH_PATHS: $(SRCROOT)/../shared/build/bin/iosArm64/releaseFramework
         OTHER_LDFLAGS: ["-framework", "RecordLabsShared"]
         # Sideloadly signs the app with your Apple ID; the .ipa is built unsigned.
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+
+  # The Home screen widget (WidgetKit): the song, its lyrics and the playback buttons,
+  # as Android's. It reads what the app writes in the App Group's folder.
+  RecordLabsWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - RecordLabsWidget
+      - Shared
+    info:
+      path: RecordLabsWidget/Info.plist
+      properties:
+        CFBundleDisplayName: Record Labs
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: RecordLabsWidget/RecordLabsWidget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.recordlabs.ios
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.recordlabs.ios.widget
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        SKIP_INSTALL: YES
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGN_IDENTITY: ""

@@ -250,6 +250,8 @@ internal class IosPlaybackEngine : PlaybackEngine {
         }
         _state.value = WindowsPlaybackSnapshot(currentTrack?.id, isPlaying, isReady, positionMs, durationMs, lastError)
         updateNowPlaying(force = false)
+        // The Home screen widget (also while the app's window is paused in the background).
+        com.recordlabs.ios.IosWidgetBridge.fromPlayer(currentTrack, isPlaying)
     }
 
     /** The lock screen / Control Center card; refreshed when something changes (iOS runs the clock itself). */
@@ -418,6 +420,13 @@ internal class IosPlaybackEngine : PlaybackEngine {
     override fun release() = Unit
 }
 
-private val sharedEngine by lazy { IosPlaybackEngine() }
+private var createdEngine: IosPlaybackEngine? = null
+private val sharedEngine by lazy { IosPlaybackEngine().also { createdEngine = it } }
 
 actual fun createPlaybackEngine(): PlaybackEngine = sharedEngine
+
+/** The app window's handler of player commands (lock screen, widget); null while it is not running. */
+internal fun iosMediaCommandHandler(): ((String) -> Unit)? = createdEngine?.onMediaCommand
+
+/** The song in the player (null before the player starts). */
+internal fun iosPlayerTrackId(): String? = createdEngine?.currentTrack?.id

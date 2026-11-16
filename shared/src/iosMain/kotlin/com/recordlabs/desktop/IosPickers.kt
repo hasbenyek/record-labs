@@ -17,13 +17,12 @@ import platform.AVFAudio.AVAudioSessionCategoryPlayAndRecord
 import platform.AVFAudio.AVAudioSessionCategoryPlayback
 import platform.AVFAudio.AVAudioSessionRecordPermissionDenied
 import platform.AVFAudio.AVAudioSessionRecordPermissionGranted
+import platform.AVFAudio.setActive
 import platform.CoreGraphics.CGRectMake
 import platform.CoreGraphics.CGSizeMake
 import platform.Foundation.NSData
-import platform.Foundation.NSDocumentDirectory
-import platform.Foundation.NSSearchPathForDirectoriesInDomains
+import platform.Foundation.NSTemporaryDirectory
 import platform.Foundation.NSURL
-import platform.Foundation.NSUserDomainMask
 import platform.PhotosUI.PHPickerConfiguration
 import platform.PhotosUI.PHPickerFilter
 import platform.PhotosUI.PHPickerResult
@@ -37,6 +36,7 @@ import platform.UIKit.UIGraphicsGetImageFromCurrentImageContext
 import platform.UIKit.UIImage
 import platform.UIKit.UIImageJPEGRepresentation
 import platform.UIKit.UIViewController
+import platform.UIKit.popoverPresentationController
 import platform.darwin.NSObject
 import platform.darwin.dispatch_async
 import platform.darwin.dispatch_get_main_queue
@@ -44,7 +44,7 @@ import platform.darwin.dispatch_get_main_queue
 /*
  * iPhone parts of features that came with Record Labs 2.0.5 for Android:
  * Recognize song (the microphone), a playlist's own cover (the photo picker) and a
- * playlist exported as a song list / CSV (saved in Files > Record Labs and shared).
+ * playlist exported as a song list / CSV (handed to the share sheet: Save to Files, AirDrop…).
  */
 
 /** The view controller on top, to show a system sheet over the app. */
@@ -189,33 +189,44 @@ actual fun rememberImagePicker(onPicked: (ByteArray?) -> Unit): () -> Unit {
 // ---- Exported files (a playlist as a song list / CSV) ----
 
 /**
- * Saves the file in the app's Documents folder (Files > On My iPhone > Record Labs) and
- * opens the share sheet for it (save to Files elsewhere, AirDrop, send to another app).
+ * The file goes to the share sheet, where it is saved (Save to Files) or sent (AirDrop,
+ * another app). It is written in the app's temporary folder first: the app's own data
+ * folder is not shown in the Files app. [onDone] gets where it went, or null when the
+ * sheet was closed without saving or sending it.
  */
 actual fun saveExportFile(defaultName: String, mimeType: String, bytes: ByteArray, onDone: (String?) -> Unit) {
-    val documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, true)
-        .firstOrNull() as? String
-    if (documents == null) {
-        onDone(null)
-        return
+    val folder = com.recordlabs.desktop.platform.File(NSTemporaryDirectory(), "exports")
+    runCatching {
+        // Only this export is kept there.
+        folder.listFiles()?.forEach { it.delete() }
+        folder.mkdirs()
     }
-    val base = defaultName.substringBeforeLast('.', defaultName).ifBlank { "Record Labs" }
-    val extension = defaultName.substringAfterLast('.', "").let { if (it.isBlank()) "" else ".$it" }
-    var file = com.recordlabs.desktop.platform.File(documents, defaultName)
-    var n = 2
-    while (file.exists()) file = com.recordlabs.desktop.platform.File(documents, "$base ($n)$extension").also { n++ }
+    val name = defaultName.ifBlank { "Record Labs" }.replace('/', '-')
+    val file = com.recordlabs.desktop.platform.File(folder.absolutePath, name)
     val written = runCatching { file.writeBytes(bytes); true }.getOrDefault(false)
     if (!written) {
         onDone(null)
         return
     }
-    onDone(file.absolutePath)
     onMain {
-        val top = topViewController() ?: return@onMain
+        val top = topViewController()
+        if (top == null) {
+            onDone(null)
+            return@onMain
+        }
         val sheet = UIActivityViewController(
             activityItems = listOf(NSURL.fileURLWithPath(file.absolutePath)),
             applicationActivities = null,
         )
+        sheet.completionWithItemsHandler = { activity, completed, _, _ ->
+            val where = when {
+                !completed -> null
+                activity.orEmpty().contains("SaveToFiles", ignoreCase = true) -> "Files"
+                activity.orEmpty().contains("AirDrop", ignoreCase = true) -> "AirDrop"
+                else -> "the app you chose"
+            }
+            onDone(where)
+        }
         // iPad: the sheet is a popover and needs a place to point at.
         sheet.popoverPresentationController?.let { popover ->
             popover.sourceView = top.view

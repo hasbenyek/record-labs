@@ -100,7 +100,7 @@ actual fun AnimatedTrackArtwork(
 }
 
 @Composable
-actual fun GoogleLoginView(onAuthenticated: () -> Unit) = IosGoogleLoginView(onAuthenticated)
+actual fun GoogleLoginView(onBack: () -> Unit, onAuthenticated: () -> Unit) = IosGoogleLoginView(onAuthenticated)
 
 /** The app's pictures and fonts (src/main/resources, copied into the app as "AppAssets"). */
 internal object IosResources {

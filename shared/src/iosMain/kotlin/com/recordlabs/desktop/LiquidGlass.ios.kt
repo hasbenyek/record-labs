@@ -26,6 +26,7 @@ internal actual fun liquidGlassRenderEffect(
     validLeft: Float, validTop: Float, validRight: Float, validBottom: Float,
     cornerRadius: Float,
     frosted: Boolean,
+    clear: Boolean,
 ): RenderEffect? {
     val effect = liquidGlassEffect ?: return null
     if (width <= 0f || height <= 0f) return null
@@ -40,9 +41,11 @@ internal actual fun liquidGlassRenderEffect(
         builder.uniform("bezel", (if (frosted) 12f else 18f) * density)
         builder.uniform("bend", (if (frosted) 10f else 16f) * density)
         // A panel is frosted and darker, so its text reads over any page.
-        builder.uniform("tintMul", if (frosted) 0.42f else 0.60f)
-        builder.uniform("tintAdd", if (frosted) 0.055f else 0.035f)
-        builder.uniform("sat", if (frosted) 1.55f else 1.35f)
+        // Clear glass (the player pages' corner buttons): barely tinted, the page shows through.
+        builder.uniform("tintMul", if (frosted) 0.42f else if (clear) 0.94f else 0.60f)
+        builder.uniform("tintAdd", if (frosted) 0.055f else if (clear) 0.012f else 0.035f)
+        builder.uniform("sat", if (frosted) 1.55f else if (clear) 1.12f else 1.35f)
+        builder.uniform("seeThrough", if (clear) 1f else 0f)
         builder.uniform("dpx", density)
         builder.uniform("touch", touchX + margin, touchY + margin)
         builder.uniform("press", press.coerceIn(0f, 1f))

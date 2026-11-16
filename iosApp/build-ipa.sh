@@ -42,6 +42,17 @@ if ls "$APP" | grep -qix -e resources -e contents; then echo "The app has a Reso
 BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
 test -n "$BUNDLE_ID" || { echo "The app has no bundle id"; exit 1; }
 echo "Bundle id: $BUNDLE_ID"
+WIDGET="$APP/PlugIns/RecordLabsWidget.appex"
+test -d "$WIDGET" || { echo "The Home screen widget was not built into the app"; exit 1; }
+# Signed ad hoc (no certificate) only to carry the entitlements (the App Group shared by
+# the app and its widget): Sideloadly reads them and signs again with your Apple ID.
+if [ -d "$APP/Frameworks" ]; then
+  find "$APP/Frameworks" -maxdepth 1 \( -name '*.framework' -o -name '*.dylib' \) -exec codesign --force --sign - {} \;
+fi
+codesign --force --sign - --entitlements "$ROOT/iosApp/RecordLabsWidget/RecordLabsWidget.entitlements" "$WIDGET"
+codesign --force --sign - --entitlements "$ROOT/iosApp/iosApp/RecordLabs.entitlements" "$APP"
+ENTITLEMENTS="$(codesign -d --entitlements - "$APP" 2>&1 || true)"
+case "$ENTITLEMENTS" in *group.com.recordlabs.ios*) ;; *) echo "The app's App Group is missing"; exit 1;; esac
 rm -rf "$OUT/Payload" && mkdir -p "$OUT/Payload"
 cp -R "$APP" "$OUT/Payload/"
 IPA="$OUT/Record-Labs-$VERSION.ipa"

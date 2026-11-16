@@ -128,6 +128,8 @@ actual object WindowsListenTogetherClient {
     actual val bufferingUsers: StateFlow<List<String>> = _bufferingUsers.asStateFlow()
     private val _guestCommand = MutableStateFlow<ListenTogetherGuestCommand?>(null)
     actual val guestCommand: StateFlow<ListenTogetherGuestCommand?> = _guestCommand.asStateFlow()
+    private val _guestControlsAllowed = MutableStateFlow(false)
+    actual val guestControlsAllowed: StateFlow<Boolean> = _guestControlsAllowed.asStateFlow()
     private var guestCommandSequence = 0L
     private val _notice = MutableStateFlow<ListenTogetherNotice?>(null)
     /** Short messages for the app's notice line (suggestions on the host, their answer on the guest). */
@@ -188,6 +190,7 @@ actual object WindowsListenTogetherClient {
      * Set by the app window.
      */
     actual var hostAlreadyHas: ((Track) -> String?)? = null
+    actual var hostApproved: ((Track) -> Unit)? = null
     /** Suggestions received (by id), for approving them later. */
     private val suggestionTracks = mutableMapOf<String, ListenTogetherTrackSuggestion>()
     private var localUsername = ""
@@ -215,6 +218,7 @@ actual object WindowsListenTogetherClient {
 
     actual fun leave() {
         intentionalClose = true
+        _guestControlsAllowed.value = false
         val current = socket
         socket = null
         current?.send(envelope("leave_room", byteArrayOf()))
@@ -357,6 +361,11 @@ actual object WindowsListenTogetherClient {
         sendControl("suggest_track", protoBytes(1 to trackPayload(track)), resendIfLost = false)
     }
 
+    actual fun sendGuestTrackCommand(action: String, track: Track) {
+        if (sessionToken.isBlank() || _isHost.value) return
+        sendControl("suggest_track", protoBytes(1 to trackPayload(guestTrackCommandTrack(action, track))), resendIfLost = false)
+    }
+
     actual fun approveSuggestion(suggestionId: String) {
         answered.add(suggestionId)
         val suggestion = suggestionTracks.remove(suggestionId)
@@ -370,6 +379,10 @@ actual object WindowsListenTogetherClient {
             return
         }
         sendControl("approve_suggestion", protoMessage(1 to suggestionId))
+        // Put in the host's queue here, after the current song and the songs added before
+        // it: the server's own copy put it at the end, and the host's queue (the room's)
+        // only took it in from the server's answer, which did not always come back.
+        suggestion?.let { runCatching { hostApproved?.invoke(it.track) } }
         suggestion?.let { postNotice("Added \"${it.track.title}\" from ${it.username}") }
     }
 
@@ -610,6 +623,8 @@ actual object WindowsListenTogetherClient {
                 val serverTime = payloadFields[9]?.let(::decodeVarInt) ?: 0L
                 val queue = fieldList.filter { it.first == 6 }.mapNotNull { trackFromPayload(it.second) }
                 val queueTitle = payloadFields[7]?.decodeToString()
+                // The host's title says whether listeners may control playback.
+                if (!_isHost.value && queueTitle != null) _guestControlsAllowed.value = queueTitle.endsWith(GUEST_CONTROLS_MARK)
                 if (track != null) lastRemoteTrack = track
                 if (queue.isNotEmpty()) lastRemoteQueue = queue
                 val effectiveTrack = track ?: lastRemoteTrack?.takeIf { trackId == null || it.id == trackId }
@@ -641,7 +656,7 @@ actual object WindowsListenTogetherClient {
                         // guest does not show it as a declined suggestion).
                         answered.add(suggestionId)
                         sendReject(suggestionId, GUEST_COMMAND)
-                        _guestCommand.value = ListenTogetherGuestCommand(track.id.removePrefix("GUEST_CMD:"), ++guestCommandSequence)
+                        _guestCommand.value = guestCommandOf(track, ++guestCommandSequence)
                         return
                     }
                     val suggestion = ListenTogetherTrackSuggestion(suggestionId, username.ifBlank { "A listener" }, track)
